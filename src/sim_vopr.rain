@@ -1,0 +1,233 @@
+module SimVopr
+
+import Types
+import Pager
+import SqlLex
+import SqlParse
+import SqlEval
+
+fn exec_sql[r](p: inout Pager, sql: Slice(r), in_txn: inout Bool) -> Result(Int, DbError) with Files {
+    with var toks = try list_new(SqlToken, 32) else DbError.Oom {
+        try SqlLex.tokenize(sql, inout toks)
+        var pos = 0
+        with st = try SqlParse.parse_next(read toks, inout pos) {
+            with qr = try SqlEval.exec_stmt(inout p, read st, inout in_txn) {
+                return ok(SqlEval.res_row_count(read qr))
+            } close SqlEval.free_result(take qr)
+        } close SqlParse.free_parsed_stmt(take st)
+    } close list_free(take toks)
+}
+
+fn query_single_int[r](p: inout Pager, sql: Slice(r), in_txn: inout Bool) -> Result(Int, DbError) with Files {
+    with var toks = try list_new(SqlToken, 32) else DbError.Oom {
+        try SqlLex.tokenize(sql, inout toks)
+        var pos = 0
+        with st = try SqlParse.parse_next(read toks, inout pos) {
+            with qr = try SqlEval.exec_stmt(inout p, read st, inout in_txn) {
+                if SqlEval.res_row_count(read qr) != 1 {
+                    return err(DbError.Corrupt)
+                }
+                let cell = try SqlEval.res_cell(read qr, 0)
+                if cell.tag != VAL_INT {
+                    return err(DbError.Corrupt)
+                }
+                return ok(cell.i)
+            } close SqlEval.free_result(take qr)
+        } close SqlParse.free_parsed_stmt(take st)
+    } close list_free(take toks)
+}
+
+fn open_retry(path: read Bytes, cfg: DbConfig) -> Result(Pager, DbError) with Files {
+    var tries = 0
+    while tries < 64 {
+        match Pager.open_pager(read path, cfg) {
+            ok(p) => {
+                return ok(p)
+            }
+            err(e) => {
+                if Eq.eq(read e, read DbError.Corrupt) {
+                    return err(e)
+                }
+                tries = tries +% 1
+            }
+        }
+    }
+    return err(DbError.Io(99))
+}
+
+fn exec_retry[r](p: inout Pager, sql: Slice(r), in_txn: inout Bool) -> Result(Unit, DbError) with Files {
+    var tries = 0
+    while tries < 64 {
+        match exec_sql(inout p, sql, inout in_txn) {
+            ok(_) => {
+                return ok(())
+            }
+            err(e) => {
+                if Eq.eq(read e, read DbError.Corrupt) {
+                    return err(e)
+                }
+                if in_txn {
+                    Pager.rollback_txn(inout p)
+                    in_txn = false
+                }
+                tries = tries +% 1
+            }
+        }
+    }
+    return err(DbError.Io(98))
+}
+
+fn transfer_txn(
+    p: inout Pager,
+    src_id: Int,
+    dst_id: Int,
+    amt: Int,
+    in_txn: inout Bool
+) -> Result(Unit, DbError) with Files {
+    _ = try exec_sql(inout p, str_slice("BEGIN"), inout in_txn)
+    with var q1 = try buf_new(64) else DbError.Oom {
+        try buf_append_bytes(inout q1, "UPDATE accounts SET bal = bal - ") else DbError.Oom
+        try buf_append_int(inout q1, amt) else DbError.Oom
+        try buf_append_bytes(inout q1, " WHERE id = ") else DbError.Oom
+        try buf_append_int(inout q1, src_id) else DbError.Oom
+        let sl1 = try buf_slice(read q1, 0, buf_len(read q1)) else DbError.Oom
+        match exec_sql(inout p, sl1, inout in_txn) {
+            ok(_) => {
+            }
+            err(e) => {
+                Pager.rollback_txn(inout p)
+                in_txn = false
+                return err(e)
+            }
+        }
+    } close buf_free(take q1)
+    with var q2 = try buf_new(64) else DbError.Oom {
+        try buf_append_bytes(inout q2, "UPDATE accounts SET bal = bal + ") else DbError.Oom
+        try buf_append_int(inout q2, amt) else DbError.Oom
+        try buf_append_bytes(inout q2, " WHERE id = ") else DbError.Oom
+        try buf_append_int(inout q2, dst_id) else DbError.Oom
+        let sl2 = try buf_slice(read q2, 0, buf_len(read q2)) else DbError.Oom
+        match exec_sql(inout p, sl2, inout in_txn) {
+            ok(_) => {
+            }
+            err(e) => {
+                Pager.rollback_txn(inout p)
+                in_txn = false
+                return err(e)
+            }
+        }
+    } close buf_free(take q2)
+    _ = try exec_sql(inout p, str_slice("COMMIT"), inout in_txn)
+    return ok(())
+}
+
+fn query_retry[r](p: inout Pager, sql: Slice(r), in_txn: inout Bool) -> Result(Int, DbError) with Files {
+    var tries = 0
+    while tries < 32 {
+        match query_single_int(inout p, sql, inout in_txn) {
+            ok(v) => {
+                return ok(v)
+            }
+            err(e) => {
+                if Eq.eq(read e, read DbError.Corrupt) {
+                    return err(e)
+                }
+                tries = tries +% 1
+            }
+        }
+    }
+    return err(DbError.Io(97))
+}
+
+fn verify_invariants(path: read Bytes, cfg: DbConfig, expected_count: Int, expected_sum: Int) -> Result(Unit, DbError) with Files {
+    with var p = try open_retry(read path, cfg) {
+        var in_txn = false
+        let cnt = try query_retry(inout p, str_slice("SELECT COUNT(*) FROM accounts"), inout in_txn)
+        if cnt != expected_count {
+            return err(DbError.Corrupt)
+        }
+        let tot = try query_retry(inout p, str_slice("SELECT SUM(bal) FROM accounts"), inout in_txn)
+        if tot != expected_sum {
+            return err(DbError.Corrupt)
+        }
+        let ghost = try query_retry(inout p, str_slice("SELECT COUNT(*) FROM accounts WHERE id = 999"), inout in_txn)
+        if ghost != 0 {
+            return err(DbError.Corrupt)
+        }
+        return ok(())
+    } close Pager.close_pager(take p)
+}
+
+fn run_vopr_scenario(path: read Bytes) -> Result(Unit, DbError) with Files {
+    let cfg = DbConfig { checkpoint_frames: 4, max_leaf_cells: 2 }
+    with var p = try open_retry(read path, cfg) {
+        var in_txn = false
+        try exec_retry(inout p, str_slice("CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, bal INT NOT NULL, tag TEXT)"), inout in_txn)
+        try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (1, 100, 'a'), (2, 100, 'b'), (3, 100, 'c')"), inout in_txn)
+        try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (4, 100, 'd'), (5, 100, 'e'), (6, 100, 'f')"), inout in_txn)
+        _ = transfer_txn(inout p, 1, 2, 25, inout in_txn)
+        if in_txn {
+            Pager.rollback_txn(inout p)
+            in_txn = false
+        }
+        if is_ok(exec_sql(inout p, str_slice("BEGIN"), inout in_txn)) and in_txn {
+            _ = exec_sql(inout p, str_slice("INSERT INTO accounts VALUES (999, 5000, 'ghost')"), inout in_txn)
+            _ = exec_sql(inout p, str_slice("ROLLBACK"), inout in_txn)
+        }
+        if not in_txn and is_ok(exec_sql(inout p, str_slice("BEGIN"), inout in_txn)) and in_txn {
+            _ = exec_sql(inout p, str_slice("INSERT INTO accounts VALUES (999, 7777, 'uncommitted')"), inout in_txn)
+        }
+    } close Pager.close_pager(take p)
+    sim_crash_recover()
+    try verify_invariants(read path, cfg, 6, 600)
+    with var p2 = try open_retry(read path, cfg) {
+        var in_txn2 = false
+        _ = transfer_txn(inout p2, 3, 4, 30, inout in_txn2)
+        if in_txn2 {
+            Pager.rollback_txn(inout p2)
+            in_txn2 = false
+        }
+        _ = Pager.checkpoint(inout p2)
+        if not in_txn2 and is_ok(exec_sql(inout p2, str_slice("BEGIN"), inout in_txn2)) and in_txn2 {
+            _ = exec_sql(inout p2, str_slice("DELETE FROM accounts WHERE id = 1"), inout in_txn2)
+        }
+    } close Pager.close_pager(take p2)
+    sim_crash_recover()
+    try verify_invariants(read path, cfg, 6, 600)
+    return ok(())
+}
+
+test "vopr verifies B+tree splits, atomic transfers, rollback, checkpoint, and torn-WAL crash recovery" {
+    handle Files with OsFiles {
+        if sim_is_active() {
+            match run_vopr_scenario("/vopr_raindb.db") {
+                ok(_) => {
+                }
+                err(e) => {
+                    match e {
+                        DbError.Corrupt => {
+                            expect_eq(10, 0)
+                        }
+                        DbError.Io(code) => {
+                            expect_eq(code, 0)
+                        }
+                        _ => {
+                            expect_eq(99, 0)
+                        }
+                    }
+                }
+            }
+        } else {
+            let td = try dir_temp() else 2
+            var p = try bytes_clone(read td) else 3
+            try bytes_append(inout p, "/vopr_raindb.db") else 4
+            var wp = try bytes_clone(read p) else 5
+            try bytes_append(inout wp, ".wal") else 6
+            let res = run_vopr_scenario(read p)
+            _ = file_remove(read p)
+            _ = file_remove(read wp)
+            _ = dir_remove(read td)
+            try res else 7
+        }
+    }
+}

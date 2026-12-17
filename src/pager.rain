@@ -40,7 +40,14 @@ wire(le) struct WalFrameHeader {
 
 struct WalStagedFrame {
     page_id: Int,
+    frame_off: Int,
     data: Bytes
+}
+
+value struct WalIdxUndo {
+    page_id: Int,
+    had_old: Bool,
+    old_off: Int
 }
 
 pub linear struct Pager {
@@ -60,6 +67,7 @@ pub linear struct Pager {
     wal_end_off: Int,
     wal_frames: Int,
     wal_last_crc: Int,
+    wal_needs_reset: Bool,
     in_txn: Bool,
     cfg: DbConfig
 }
@@ -305,16 +313,17 @@ fn replay_wal_into(p: inout Pager) -> Result(Unit, DbError) with Files {
                                                 keep_going = false
                                             } else {
                                                 scan_crc = fh.frame_crc
+                                                let this_off = scan_off
                                                 scan_off = scan_off +% frame_sz
                                                 scan_frames = scan_frames +% 1
-                                                _ = try list_push(inout staged, WalStagedFrame { page_id: fh.page_id, data: pbytes }) else DbError.Oom
+                                                _ = try list_push(inout staged, WalStagedFrame { page_id: fh.page_id, frame_off: this_off, data: pbytes }) else DbError.Oom
                                                 if fh.db_page_count > 0 {
                                                     let sn = list_len(read staged)
                                                     var i = 0
                                                     while i < sn {
                                                         let sf = try list_get(read staged, i) else DbError.Oom
                                                         _ = try map_put(inout p.committed, sf.page_id, read sf.data) else DbError.Oom
-                                                        _ = try map_put(inout p.wal_dirty, sf.page_id, 1) else DbError.Oom
+                                                        _ = try map_put(inout p.wal_dirty, sf.page_id, sf.frame_off) else DbError.Oom
                                                         if sf.page_id == 0 {
                                                             let dh = try decode_db_header(read sf.data)
                                                             p.committed_cat_root = dh.catalog_root
@@ -373,7 +382,7 @@ fn make_pager_struct(
         ok(dirty) => {
             match map_new(Int, Int, 16) {
                 ok(wd) => {
-                    return ok(Pager { db_path: db_path, wal_path: wal_path, db_file: db_file, committed: committed, dirty: dirty, wal_dirty: wd, committed_pages: page_count, staged_pages: page_count, committed_cat_root: cat_root, staged_cat_root: cat_root, committed_next_tid: next_tid, staged_next_tid: next_tid, wal_salt: wal_salt, wal_end_off: wire_size(WalHeader), wal_frames: 0, wal_last_crc: 0, in_txn: false, cfg: cfg })
+                    return ok(Pager { db_path: db_path, wal_path: wal_path, db_file: db_file, committed: committed, dirty: dirty, wal_dirty: wd, committed_pages: page_count, staged_pages: page_count, committed_cat_root: cat_root, staged_cat_root: cat_root, committed_next_tid: next_tid, staged_next_tid: next_tid, wal_salt: wal_salt, wal_end_off: wire_size(WalHeader), wal_frames: 0, wal_last_crc: 0, wal_needs_reset: false, in_txn: false, cfg: cfg })
                 }
                 err(_) => {
                     map_free(take dirty)
@@ -463,6 +472,11 @@ pub fn open_pager(db_path_in: read Bytes, cfg: DbConfig) -> Result(Pager, DbErro
                                                                 croot = dh.catalog_root
                                                                 ntid = dh.next_table_id
                                                                 salt = dh.wal_salt
+                                                                if not is_ok(file_sync_fd(read df)) {
+                                                                    map_free(take committed)
+                                                                    file_close(take df)
+                                                                    return err(DbError.Io(5))
+                                                                }
                                                                 _ = map_put(inout committed, 0, read p0)
                                                             }
                                                             err(e) => {
@@ -529,7 +543,7 @@ pub fn open_pager(db_path_in: read Bytes, cfg: DbConfig) -> Result(Pager, DbErro
 }
 
 pub fn close_pager(p: take Pager) -> Unit with Files {
-    let Pager { db_path: _, wal_path: _, db_file: df, committed: c, dirty: d, wal_dirty: wd, committed_pages: _, staged_pages: _, committed_cat_root: _, staged_cat_root: _, committed_next_tid: _, staged_next_tid: _, wal_salt: _, wal_end_off: _, wal_frames: _, wal_last_crc: _, in_txn: _, cfg: _ } = p
+    let Pager { db_path: _, wal_path: _, db_file: df, committed: c, dirty: d, wal_dirty: wd, committed_pages: _, staged_pages: _, committed_cat_root: _, staged_cat_root: _, committed_next_tid: _, staged_next_tid: _, wal_salt: _, wal_end_off: _, wal_frames: _, wal_last_crc: _, wal_needs_reset: _, in_txn: _, cfg: _ } = p
     map_free(take c)
     map_free(take d)
     map_free(take wd)
@@ -590,70 +604,117 @@ pub fn write_page(p: inout Pager, pid: Int, data: read Bytes) -> Result(Unit, Db
     return ok(())
 }
 
+fn read_committed_from_disk(p: read Pager, pid: Int) -> Result(Bytes, DbError) with Files {
+    match map_get(read p.wal_dirty, pid) {
+        ok(foff) => {
+            let data_off = foff +% wire_size(WalFrameHeader)
+            with wf = try map_err(file_open(read p.wal_path, 0), |ec| => DbError.Io(ec)) {
+                _ = try map_err(file_seek(read wf, data_off), |ec| => DbError.Io(ec))
+                with var rb = try buf_new(PAGE_SIZE) else DbError.Oom {
+                    let got = try read_exact_fd(read wf, PAGE_SIZE, inout rb)
+                    if got != PAGE_SIZE {
+                        return err(DbError.Corrupt)
+                    }
+                    let rsl = try buf_slice(read rb, 0, PAGE_SIZE) else DbError.Corrupt
+                    return map_err(bytes_from_slice(rsl), |_| => DbError.Oom)
+                } close buf_free(take rb)
+            } close file_close(take wf)
+        }
+        err(_) => {
+            let off = pid *% PAGE_SIZE
+            _ = try map_err(file_seek(read p.db_file, off), |ec| => DbError.Io(ec))
+            with var rb = try buf_new(PAGE_SIZE) else DbError.Oom {
+                let got = try read_exact_fd(read p.db_file, PAGE_SIZE, inout rb)
+                if got != PAGE_SIZE {
+                    return err(DbError.Corrupt)
+                }
+                let rsl = try buf_slice(read rb, 0, PAGE_SIZE) else DbError.Corrupt
+                return map_err(bytes_from_slice(rsl), |_| => DbError.Oom)
+            } close buf_free(take rb)
+        }
+    }
+}
+
 pub fn read_page(p: inout Pager, pid: Int) -> Result(Bytes, DbError) with Files {
     if pid < 0 or pid >= p.staged_pages {
         return err(DbError.Corrupt)
     }
-    match map_get(read p.dirty, pid) {
-        ok(b) => {
-            return ok(b)
-        }
-        err(_) => {
-        }
+    if map_has(read p.dirty, pid) {
+        return map_err(map_get(read p.dirty, pid), |_| => DbError.Oom)
     }
-    match map_get(read p.committed, pid) {
-        ok(b) => {
-            return ok(b)
-        }
-        err(_) => {
-        }
+    if map_has(read p.committed, pid) {
+        return map_err(map_get(read p.committed, pid), |_| => DbError.Oom)
     }
-    let off = pid *% PAGE_SIZE
-    _ = try map_err(file_seek(read p.db_file, off), |ec| => DbError.Io(ec))
-    with var rb = try buf_new(PAGE_SIZE) else DbError.Oom {
-        let got = try read_exact_fd(read p.db_file, PAGE_SIZE, inout rb)
-        if got != PAGE_SIZE {
-            return err(DbError.Corrupt)
-        }
-        let rsl = try buf_slice(read rb, 0, PAGE_SIZE) else DbError.Corrupt
-        let pb = try bytes_from_slice(rsl) else DbError.Oom
-        _ = try map_put(inout p.committed, pid, read pb) else DbError.Oom
-        return ok(pb)
-    } close buf_free(take rb)
+    let pb = try read_committed_from_disk(read p, pid)
+    _ = map_put(inout p.committed, pid, read pb)
+    return ok(pb)
 }
 
 pub fn checkpoint(p: inout Pager) -> Result(Unit, DbError) with Files {
-    if map_len(read p.wal_dirty) == 0 and p.wal_frames == 0 {
+    if map_len(read p.wal_dirty) == 0 and p.wal_frames == 0 and not p.wal_needs_reset {
         return ok(())
     }
-    with var pids = try map_keys(read p.wal_dirty) else DbError.Oom {
-        Sort.sort_list(inout pids)
-        let n = list_len(read pids)
-        var i = 0
-        with var wb = try buf_new(PAGE_SIZE) else DbError.Oom {
-            while i < n {
-                let pid = try list_get(read pids, i) else DbError.Oom
-                match map_get(read p.committed, pid) {
-                    ok(pb) => {
-                        buf_clear(inout wb)
-                        try buf_append_bytes(inout wb, read pb) else DbError.Oom
-                        _ = try map_err(file_seek(read p.db_file, pid *% PAGE_SIZE), |ec| => DbError.Io(ec))
-                        try write_all_fd(read p.db_file, read wb)
+    if map_len(read p.wal_dirty) > 0 {
+        with var pids = try map_keys(read p.wal_dirty) else DbError.Oom {
+            Sort.sort_list(inout pids)
+            let n = list_len(read pids)
+            var i = 0
+            with var wb = try buf_new(PAGE_SIZE) else DbError.Oom {
+                while i < n {
+                    let pid = try list_get(read pids, i) else DbError.Oom
+                    var pb = ""
+                    match map_get(read p.committed, pid) {
+                        ok(cached) => {
+                            pb = cached
+                        }
+                        err(_) => {
+                            pb = try read_committed_from_disk(read p, pid)
+                        }
                     }
-                    err(_) => {
-                        return err(DbError.Corrupt)
-                    }
+                    buf_clear(inout wb)
+                    try buf_append_bytes(inout wb, read pb) else DbError.Oom
+                    _ = try map_err(file_seek(read p.db_file, pid *% PAGE_SIZE), |ec| => DbError.Io(ec))
+                    try write_all_fd(read p.db_file, read wb)
+                    i = i +% 1
                 }
-                i = i +% 1
-            }
-        } close buf_free(take wb)
-    } close list_free(take pids)
-    try map_err(file_sync_fd(read p.db_file), |ec| => DbError.Io(ec))
+            } close buf_free(take wb)
+        } close list_free(take pids)
+        try map_err(file_sync_fd(read p.db_file), |ec| => DbError.Io(ec))
+        map_clear(inout p.wal_dirty)
+    }
+    p.wal_needs_reset = true
     let hcrc = try reset_wal_file(read p.wal_path, p.wal_salt)
-    map_clear(inout p.wal_dirty)
+    p.wal_needs_reset = false
     p.wal_end_off = wire_size(WalHeader)
     p.wal_frames = 0
     p.wal_last_crc = hcrc
+    return ok(())
+}
+
+fn undo_wal_dirty(wal_dirty: inout Map(Int, Int), undos: read List(WalIdxUndo)) -> Unit {
+    var i = list_len(read undos)
+    while i > 0 {
+        i = i -% 1
+        match list_get(read undos, i) {
+            ok(u) => {
+                if u.had_old {
+                    _ = map_put(inout wal_dirty, u.page_id, u.old_off)
+                } else {
+                    _ = map_remove(inout wal_dirty, u.page_id)
+                }
+            }
+            err(_) => {
+            }
+        }
+    }
+}
+
+fn write_wal_batch(wal_path: read Bytes, off: Int, batch: read ByteBuf) -> Result(Unit, DbError) with Files {
+    with wf = try map_err(file_open(read wal_path, 3), |ec| => DbError.Io(ec)) {
+        _ = try map_err(file_seek(read wf, off), |ec| => DbError.Io(ec))
+        try write_all_fd(read wf, read batch)
+        try map_err(file_sync_fd(read wf), |ec| => DbError.Io(ec))
+    } close file_close(take wf)
     return ok(())
 }
 
@@ -663,6 +724,16 @@ pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
         p.in_txn = false
         return ok(())
     }
+    if p.wal_frames >= p.cfg.checkpoint_frames {
+        _ = checkpoint(inout p)
+    }
+    if p.wal_needs_reset {
+        let hcrc = try reset_wal_file(read p.wal_path, p.wal_salt)
+        p.wal_needs_reset = false
+        p.wal_end_off = wire_size(WalHeader)
+        p.wal_frames = 0
+        p.wal_last_crc = hcrc
+    }
     let p0 = try encode_db_header_page(p.staged_pages, p.staged_cat_root, p.staged_next_tid, p.wal_salt)
     _ = try map_put(inout p.dirty, 0, read p0) else DbError.Oom
     with var pids = try map_keys(read p.dirty) else DbError.Oom {
@@ -671,39 +742,92 @@ pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
         let fh_sz = wire_size(WalFrameHeader)
         let frame_sz = fh_sz +% PAGE_SIZE
         with var batch = try buf_new(n *% frame_sz) else DbError.Oom {
-            var cur_crc = p.wal_last_crc
-            var i = 0
-            while i < n {
-                let pid = try list_get(read pids, i) else DbError.Oom
-                let pb = try map_get(read p.dirty, pid) else DbError.Corrupt
-                var commit_pc = 0
-                if i +% 1 == n {
-                    commit_pc = p.staged_pages
+            with var undos = try list_new(WalIdxUndo, n) else DbError.Oom {
+                var cur_crc = p.wal_last_crc
+                var i = 0
+                while i < n {
+                    let pid = try list_get(read pids, i) else DbError.Oom
+                    var pb = ""
+                    match map_get(read p.dirty, pid) {
+                        ok(b) => {
+                            pb = b
+                        }
+                        err(_) => {
+                            undo_wal_dirty(inout p.wal_dirty, read undos)
+                            return err(DbError.Oom)
+                        }
+                    }
+                    var commit_pc = 0
+                    if i +% 1 == n {
+                        commit_pc = p.staged_pages
+                    }
+                    let this_off = p.wal_end_off +% buf_len(read batch)
+                    match map_get(read p.wal_dirty, pid) {
+                        ok(old_off) => {
+                            if not is_ok(list_push(inout undos, WalIdxUndo { page_id: pid, had_old: true, old_off: old_off })) {
+                                undo_wal_dirty(inout p.wal_dirty, read undos)
+                                return err(DbError.Oom)
+                            }
+                        }
+                        err(_) => {
+                            if not is_ok(list_push(inout undos, WalIdxUndo { page_id: pid, had_old: false, old_off: 0 })) {
+                                undo_wal_dirty(inout p.wal_dirty, read undos)
+                                return err(DbError.Oom)
+                            }
+                        }
+                    }
+                    if not is_ok(map_put(inout p.wal_dirty, pid, this_off)) {
+                        undo_wal_dirty(inout p.wal_dirty, read undos)
+                        return err(DbError.Oom)
+                    }
+                    match append_wal_frame(inout batch, pid, commit_pc, p.wal_salt, cur_crc, read pb) {
+                        ok(nc) => {
+                            cur_crc = nc
+                        }
+                        err(e) => {
+                            undo_wal_dirty(inout p.wal_dirty, read undos)
+                            return err(e)
+                        }
+                    }
+                    i = i +% 1
                 }
-                cur_crc = try append_wal_frame(inout batch, pid, commit_pc, p.wal_salt, cur_crc, read pb)
-                i = i +% 1
-            }
-            with wf = try map_err(file_open(read p.wal_path, 3), |ec| => DbError.Io(ec)) {
-                _ = try map_err(file_seek(read wf, p.wal_end_off), |ec| => DbError.Io(ec))
-                try write_all_fd(read wf, read batch)
-                try map_err(file_sync_fd(read wf), |ec| => DbError.Io(ec))
-            } close file_close(take wf)
-            var j = 0
-            while j < n {
-                let pid = try list_get(read pids, j) else DbError.Oom
-                let pb = try map_get(read p.dirty, pid) else DbError.Corrupt
-                _ = try map_put(inout p.committed, pid, read pb) else DbError.Oom
-                _ = try map_put(inout p.wal_dirty, pid, 1) else DbError.Oom
-                j = j +% 1
-            }
-            p.wal_end_off = p.wal_end_off +% buf_len(read batch)
-            p.wal_frames = p.wal_frames +% n
-            p.wal_last_crc = cur_crc
-            p.committed_pages = p.staged_pages
-            p.committed_cat_root = p.staged_cat_root
-            p.committed_next_tid = p.staged_next_tid
-            map_clear(inout p.dirty)
-            p.in_txn = false
+                match write_wal_batch(read p.wal_path, p.wal_end_off, read batch) {
+                    ok(_) => {
+                    }
+                    err(e) => {
+                        undo_wal_dirty(inout p.wal_dirty, read undos)
+                        return err(e)
+                    }
+                }
+                p.wal_end_off = p.wal_end_off +% buf_len(read batch)
+                p.wal_frames = p.wal_frames +% n
+                p.wal_last_crc = cur_crc
+                p.committed_pages = p.staged_pages
+                p.committed_cat_root = p.staged_cat_root
+                p.committed_next_tid = p.staged_next_tid
+                var j = 0
+                while j < n {
+                    match list_get(read pids, j) {
+                        ok(pid) => {
+                            match map_get(read p.dirty, pid) {
+                                ok(pb) => {
+                                    if not is_ok(map_put(inout p.committed, pid, read pb)) {
+                                        _ = map_remove(inout p.committed, pid)
+                                    }
+                                }
+                                err(_) => {
+                                    _ = map_remove(inout p.committed, pid)
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    j = j +% 1
+                }
+                map_clear(inout p.dirty)
+                p.in_txn = false
+            } close list_free(take undos)
         } close buf_free(take batch)
     } close list_free(take pids)
     if p.wal_frames >= p.cfg.checkpoint_frames {

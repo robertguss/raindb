@@ -551,8 +551,8 @@ fn has_agg_in_proj(proj_roots: read List(Int), exprs: read List(ExprNode)) -> Re
     return ok(false)
 }
 
-fn infer_expr_oid(exprs: read List(ExprNode), eid: Int, cols: read List(ColDef)) -> Result(Int, DbError) {
-    if eid < 0 or eid >= list_len(read exprs) {
+fn infer_expr_oid_rec(exprs: read List(ExprNode), eid: Int, cols: read List(ColDef), depth: Int) -> Result(Int, DbError) {
+    if depth > 64 or eid < 0 or eid >= list_len(read exprs) {
         return ok(25)
     }
     let nd = try list_get(read exprs, eid) else DbError.Oom
@@ -573,6 +573,33 @@ fn infer_expr_oid(exprs: read List(ExprNode), eid: Int, cols: read List(ColDef))
             return ok(Types.col_type_pg_oid(cd.col_type))
         }
     }
+    if nd.kind == EX_UNARY {
+        if nd.op == OP_NOT {
+            return ok(16)
+        }
+        return infer_expr_oid_rec(read exprs, nd.left, read cols, depth +% 1)
+    }
+    if nd.kind == EX_BINARY {
+        if nd.op == OP_ADD or nd.op == OP_SUB or nd.op == OP_MUL or nd.op == OP_DIV or nd.op == OP_MOD {
+            let loid = try infer_expr_oid_rec(read exprs, nd.left, read cols, depth +% 1)
+            let roid = try infer_expr_oid_rec(read exprs, nd.right, read cols, depth +% 1)
+            if loid == 701 or roid == 701 {
+                return ok(701)
+            }
+            return ok(20)
+        }
+        return ok(16)
+    }
+    if nd.kind == EX_FN {
+        let nsl = try bytes_slice(read nd.s, 0, bytes_len(read nd.s)) else DbError.Oom
+        if Str.eq_ci(nsl, str_slice("LENGTH")) {
+            return ok(20)
+        }
+        if Str.eq_ci(nsl, str_slice("ABS")) {
+            return infer_expr_oid_rec(read exprs, nd.left, read cols, depth +% 1)
+        }
+        return ok(25)
+    }
     if nd.kind == EX_AGG {
         if nd.op == AGG_COUNT {
             return ok(20)
@@ -580,9 +607,13 @@ fn infer_expr_oid(exprs: read List(ExprNode), eid: Int, cols: read List(ColDef))
         if nd.op == AGG_AVG {
             return ok(701)
         }
-        return infer_expr_oid(read exprs, nd.left, read cols)
+        return infer_expr_oid_rec(read exprs, nd.left, read cols, depth +% 1)
     }
     return ok(25)
+}
+
+fn infer_expr_oid(exprs: read List(ExprNode), eid: Int, cols: read List(ColDef)) -> Result(Int, DbError) {
+    return infer_expr_oid_rec(read exprs, eid, read cols, 0)
 }
 
 fn exec_select_agg(
