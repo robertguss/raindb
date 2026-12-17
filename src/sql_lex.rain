@@ -1,0 +1,251 @@
+module SqlLex
+
+import std.Str
+import Types
+
+pub const TOK_IDENT: Int = 1
+pub const TOK_INT: Int = 2
+pub const TOK_FLOAT: Int = 3
+pub const TOK_STR: Int = 4
+pub const TOK_STAR: Int = 5
+pub const TOK_COMMA: Int = 6
+pub const TOK_LPAREN: Int = 7
+pub const TOK_RPAREN: Int = 8
+pub const TOK_SEMI: Int = 9
+pub const TOK_DOT: Int = 10
+pub const TOK_EQ: Int = 11
+pub const TOK_NEQ: Int = 12
+pub const TOK_LT: Int = 13
+pub const TOK_LE: Int = 14
+pub const TOK_GT: Int = 15
+pub const TOK_GE: Int = 16
+pub const TOK_PLUS: Int = 17
+pub const TOK_MINUS: Int = 18
+pub const TOK_SLASH: Int = 19
+pub const TOK_PERCENT: Int = 20
+pub const TOK_EOF: Int = 21
+
+pub struct SqlToken {
+    kind: Int,
+    text: Bytes,
+    i: Int,
+    f: Float64
+}
+
+fn is_ws(c: Int) -> Bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r'
+}
+
+fn is_alpha(c: Int) -> Bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
+}
+
+fn is_digit(c: Int) -> Bool {
+    return c >= '0' and c <= '9'
+}
+
+fn is_alnum(c: Int) -> Bool {
+    return is_alpha(c) or is_digit(c)
+}
+
+fn peek_byte[r](s: Slice(r), idx: Int) -> Int {
+    if idx < 0 or idx >= slice_len(s) {
+        return -1
+    }
+    return s[idx]
+}
+
+pub fn tok_is_kw(t: read SqlToken, kw: Slice(static)) -> Bool {
+    if t.kind != TOK_IDENT {
+        return false
+    }
+    match bytes_slice(read t.text, 0, bytes_len(read t.text)) {
+        ok(sl) => {
+            return Str.eq_ci(sl, kw)
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+pub fn tokenize[r](sql: Slice(r), out: inout List(SqlToken)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    let n = slice_len(sql)
+    var i = 0
+    while i < n {
+        let c = sql[i]
+        if is_ws(c) {
+            i = i +% 1
+        } else if c == '-' and peek_byte(sql, i +% 1) == '-' {
+            i = i +% 2
+            while i < n and sql[i] != '\n' {
+                i = i +% 1
+            }
+        } else if c == '\'' {
+            i = i +% 1
+            with var sb = try buf_new(32) else DbError.Oom {
+                var closed = false
+                while i < n {
+                    let ch = sql[i]
+                    if ch == '\'' {
+                        if peek_byte(sql, i +% 1) == '\'' {
+                            try buf_push_byte(inout sb, '\'') else DbError.Oom
+                            i = i +% 2
+                        } else {
+                            i = i +% 1
+                            closed = true
+                            break
+                        }
+                    } else {
+                        try buf_push_byte(inout sb, ch) else DbError.Oom
+                        i = i +% 1
+                    }
+                }
+                if not closed {
+                    return err(DbError.Syntax)
+                }
+                let ssl = try buf_slice(read sb, 0, buf_len(read sb)) else DbError.Oom
+                let sbytes = try bytes_from_slice(ssl) else DbError.Oom
+                _ = try list_push(inout out, SqlToken { kind: TOK_STR, text: sbytes, i: 0, f: 0.0 }) else DbError.Oom
+            } close buf_free(take sb)
+        } else if c == '"' {
+            i = i +% 1
+            with var ib = try buf_new(32) else DbError.Oom {
+                var closed = false
+                while i < n {
+                    let ch = sql[i]
+                    if ch == '"' {
+                        if peek_byte(sql, i +% 1) == '"' {
+                            try buf_push_byte(inout ib, '"') else DbError.Oom
+                            i = i +% 2
+                        } else {
+                            i = i +% 1
+                            closed = true
+                            break
+                        }
+                    } else {
+                        try buf_push_byte(inout ib, ch) else DbError.Oom
+                        i = i +% 1
+                    }
+                }
+                if not closed {
+                    return err(DbError.Syntax)
+                }
+                let isl = try buf_slice(read ib, 0, buf_len(read ib)) else DbError.Oom
+                let ibytes = try bytes_from_slice(isl) else DbError.Oom
+                _ = try list_push(inout out, SqlToken { kind: TOK_IDENT, text: ibytes, i: 0, f: 0.0 }) else DbError.Oom
+            } close buf_free(take ib)
+        } else if is_alpha(c) {
+            let start = i
+            while i < n and is_alnum(sql[i]) {
+                i = i +% 1
+            }
+            if start < 0 or i < start or i > n {
+                return err(DbError.Syntax)
+            }
+            let txt = try bytes_from_slice(sql[start .. i]) else DbError.Oom
+            _ = try list_push(inout out, SqlToken { kind: TOK_IDENT, text: txt, i: 0, f: 0.0 }) else DbError.Oom
+        } else if is_digit(c) {
+            let start = i
+            var has_dot = false
+            while i < n and is_digit(sql[i]) {
+                i = i +% 1
+            }
+            if peek_byte(sql, i) == '.' and is_digit(peek_byte(sql, i +% 1)) {
+                has_dot = true
+                i = i +% 1
+                while i < n and is_digit(sql[i]) {
+                    i = i +% 1
+                }
+            }
+            if start < 0 or i < start or i > n {
+                return err(DbError.Syntax)
+            }
+            let num_sl = sql[start .. i]
+            let txt = try bytes_from_slice(num_sl) else DbError.Oom
+            if has_dot {
+                let fv = try slice_parse_float(num_sl) else DbError.Syntax
+                _ = try list_push(inout out, SqlToken { kind: TOK_FLOAT, text: txt, i: 0, f: fv }) else DbError.Oom
+            } else {
+                let iv = try slice_parse_int(num_sl) else DbError.Syntax
+                _ = try list_push(inout out, SqlToken { kind: TOK_INT, text: txt, i: iv, f: 0.0 }) else DbError.Oom
+            }
+        } else if c == '*' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_STAR, text: "*", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == ',' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_COMMA, text: ",", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == '(' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_LPAREN, text: "(", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == ')' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_RPAREN, text: ")", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == ';' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_SEMI, text: ";", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == '.' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_DOT, text: ".", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == '+' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_PLUS, text: "+", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == '-' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_MINUS, text: "-", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == '/' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_SLASH, text: "/", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == '%' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_PERCENT, text: "%", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == '=' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_EQ, text: "=", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 1
+        } else if c == '!' and peek_byte(sql, i +% 1) == '=' {
+            _ = try list_push(inout out, SqlToken { kind: TOK_NEQ, text: "!=", i: 0, f: 0.0 }) else DbError.Oom
+            i = i +% 2
+        } else if c == '<' {
+            if peek_byte(sql, i +% 1) == '=' {
+                _ = try list_push(inout out, SqlToken { kind: TOK_LE, text: "<=", i: 0, f: 0.0 }) else DbError.Oom
+                i = i +% 2
+            } else if peek_byte(sql, i +% 1) == '>' {
+                _ = try list_push(inout out, SqlToken { kind: TOK_NEQ, text: "<>", i: 0, f: 0.0 }) else DbError.Oom
+                i = i +% 2
+            } else {
+                _ = try list_push(inout out, SqlToken { kind: TOK_LT, text: "<", i: 0, f: 0.0 }) else DbError.Oom
+                i = i +% 1
+            }
+        } else if c == '>' {
+            if peek_byte(sql, i +% 1) == '=' {
+                _ = try list_push(inout out, SqlToken { kind: TOK_GE, text: ">=", i: 0, f: 0.0 }) else DbError.Oom
+                i = i +% 2
+            } else {
+                _ = try list_push(inout out, SqlToken { kind: TOK_GT, text: ">", i: 0, f: 0.0 }) else DbError.Oom
+                i = i +% 1
+            }
+        } else {
+            return err(DbError.Syntax)
+        }
+    }
+    _ = try list_push(inout out, SqlToken { kind: TOK_EOF, text: "", i: 0, f: 0.0 }) else DbError.Oom
+    return ok(())
+}
+
+test "sql lexer tokenizes strings, numbers, comments, and operators" {
+    with var toks = try list_new(SqlToken, 16) else 1 {
+        try tokenize(str_slice("SELECT id, 'it''s', 3.5 >= 2 FROM t; -- done"), inout toks) else 2
+        expect_eq(list_len(read toks), 12)
+        let t0 = try list_get(read toks, 0) else 3
+        expect(tok_is_kw(read t0, str_slice("SELECT")))
+        let t3 = try list_get(read toks, 3) else 4
+        expect_eq(t3.kind, TOK_STR)
+        expect(bytes_eq(read t3.text, "it's"))
+        let t5 = try list_get(read toks, 5) else 5
+        expect_eq(t5.kind, TOK_FLOAT)
+        let t6 = try list_get(read toks, 6) else 6
+        expect_eq(t6.kind, TOK_GE)
+    } close list_free(take toks)
+}

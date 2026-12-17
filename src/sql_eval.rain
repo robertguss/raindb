@@ -1,0 +1,1394 @@
+module SqlEval
+
+import std.Str
+import std.Sort
+import Types
+import Pager
+import BTree
+import Catalog
+import SqlLex
+import SqlParse
+
+pub linear struct QueryResult {
+    col_names: List(Bytes),
+    col_oids: List(Int),
+    cells: List(SqlVal),
+    row_count: Int,
+    cmd_tag: Bytes,
+    has_rows: Bool,
+    is_empty: Bool
+}
+
+struct SortKeyRow {
+    key: SqlVal,
+    row_idx: Int,
+    desc: Bool
+}
+
+impl Ord for SortKeyRow {
+    fn cmp(a: read SortKeyRow, b: read SortKeyRow) -> Int {
+        let c = Types.val_cmp(read a.key, read b.key)
+        if c != 0 {
+            if a.desc {
+                return 0 -% c
+            }
+            return c
+        }
+        if a.row_idx < b.row_idx {
+            return -1
+        }
+        if a.row_idx > b.row_idx {
+            return 1
+        }
+        return 0
+    }
+}
+
+pub fn new_result() -> Result(QueryResult, DbError) {
+    let cn = try list_new(Bytes, 8) else DbError.Oom
+    match list_new(Int, 8) {
+        ok(co) => {
+            match list_new(SqlVal, 16) {
+                ok(ce) => {
+                    return ok(QueryResult { col_names: cn, col_oids: co, cells: ce, row_count: 0, cmd_tag: "", has_rows: false, is_empty: false })
+                }
+                err(_) => {
+                    list_free(take cn)
+                    list_free(take co)
+                    return err(DbError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            list_free(take cn)
+            return err(DbError.Oom)
+        }
+    }
+}
+
+pub fn free_result(qr: take QueryResult) -> Unit {
+    let QueryResult { col_names: cn, col_oids: co, cells: ce, row_count: _, cmd_tag: _, has_rows: _, is_empty: _ } = qr
+    list_free(take cn)
+    list_free(take co)
+    list_free(take ce)
+}
+
+pub fn res_is_empty(qr: read QueryResult) -> Bool {
+    return qr.is_empty
+}
+
+pub fn res_has_rows(qr: read QueryResult) -> Bool {
+    return qr.has_rows
+}
+
+pub fn res_row_count(qr: read QueryResult) -> Int {
+    return qr.row_count
+}
+
+pub fn res_col_count(qr: read QueryResult) -> Int {
+    return list_len(read qr.col_names)
+}
+
+pub fn res_cmd_tag(qr: read QueryResult) -> Result(Bytes, DbError) {
+    return map_err(bytes_clone(read qr.cmd_tag), |_| => DbError.Oom)
+}
+
+pub fn res_col_name(qr: read QueryResult, idx: Int) -> Result(Bytes, DbError) {
+    return map_err(list_get(read qr.col_names, idx), |_| => DbError.Oom)
+}
+
+pub fn res_col_oid(qr: read QueryResult, idx: Int) -> Result(Int, DbError) {
+    return map_err(list_get(read qr.col_oids, idx), |_| => DbError.Oom)
+}
+
+pub fn res_cell(qr: read QueryResult, idx: Int) -> Result(SqlVal, DbError) {
+    return map_err(list_get(read qr.cells, idx), |_| => DbError.Oom)
+}
+
+fn make_tag_count(prefix: Slice(static), n: Int) -> Result(Bytes, DbError) {
+    with var b = try buf_new(32) else DbError.Oom {
+        try buf_append_slice(inout b, prefix) else DbError.Oom
+        try buf_append_int(inout b, n) else DbError.Oom
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+fn like_match_at[rp, rs](pat: Slice(rp), pi_in: Int, txt: Slice(rs), si_in: Int, depth: Int) -> Bool {
+    if depth >= 64 or pi_in < 0 or si_in < 0 {
+        return false
+    }
+    let plen = slice_len(pat)
+    let slen = slice_len(txt)
+    var pi = pi_in
+    var si = si_in
+    while pi >= 0 and pi < plen {
+        let pb = pat[pi]
+        if pb == '%' {
+            while pi >= 0 and pi < plen and pat[pi] == '%' {
+                pi = pi +% 1
+            }
+            if pi == plen {
+                return true
+            }
+            var k = si
+            while k <= slen {
+                if like_match_at(pat, pi, txt, k, depth +% 1) {
+                    return true
+                }
+                k = k +% 1
+            }
+            return false
+        }
+        if si < 0 or si >= slen {
+            return false
+        }
+        if pb != '_' and pb != txt[si] {
+            return false
+        }
+        pi = pi +% 1
+        si = si +% 1
+    }
+    return si == slen
+}
+
+fn like_bytes(txt: read Bytes, pat: read Bytes) -> Bool {
+    match bytes_slice(read pat, 0, bytes_len(read pat)) {
+        ok(psl) => {
+            match bytes_slice(read txt, 0, bytes_len(read txt)) {
+                ok(tsl) => {
+                    return like_match_at(psl, 0, tsl, 0, 0)
+                }
+                err(_) => {
+                    return false
+                }
+            }
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+fn coerce_val(v: read SqlVal, target_type: Int, not_null: Bool) -> Result(SqlVal, DbError) {
+    if v.tag == VAL_NULL {
+        if not_null {
+            return err(DbError.Constraint)
+        }
+        return ok(Types.val_null())
+    }
+    if target_type == COL_INT {
+        if v.tag == VAL_INT {
+            return ok(Types.val_int(v.i))
+        }
+        if v.tag == VAL_FLOAT {
+            let iv = try float_to_int(v.f) else DbError.Constraint
+            return ok(Types.val_int(iv))
+        }
+        return err(DbError.Constraint)
+    }
+    if target_type == COL_FLOAT {
+        if v.tag == VAL_FLOAT {
+            return ok(Types.val_float(v.f))
+        }
+        if v.tag == VAL_INT {
+            return ok(Types.val_float(int_to_float(v.i)))
+        }
+        return err(DbError.Constraint)
+    }
+    if target_type == COL_TEXT {
+        if v.tag == VAL_TEXT {
+            return Types.clone_val(read v)
+        }
+        return err(DbError.Constraint)
+    }
+    if target_type == COL_BOOL {
+        if v.tag == VAL_BOOL {
+            return ok(Types.val_bool(v.b))
+        }
+        return err(DbError.Constraint)
+    }
+    return Types.clone_val(read v)
+}
+
+fn eval_arith(op: Int, lv: read SqlVal, rv: read SqlVal) -> Result(SqlVal, DbError) {
+    if lv.tag == VAL_NULL or rv.tag == VAL_NULL {
+        return ok(Types.val_null())
+    }
+    if lv.tag == VAL_INT and rv.tag == VAL_INT {
+        if op == OP_ADD {
+            let r = try add_checked(lv.i, rv.i) else DbError.Runtime
+            return ok(Types.val_int(r))
+        }
+        if op == OP_SUB {
+            let r = try sub_checked(lv.i, rv.i) else DbError.Runtime
+            return ok(Types.val_int(r))
+        }
+        if op == OP_MUL {
+            let r = try mul_checked(lv.i, rv.i) else DbError.Runtime
+            return ok(Types.val_int(r))
+        }
+        if op == OP_DIV {
+            if rv.i == 0 {
+                return err(DbError.DivZero)
+            }
+            let r = try div_checked(lv.i, rv.i) else DbError.DivZero
+            return ok(Types.val_int(r))
+        }
+        if op == OP_MOD {
+            if rv.i == 0 {
+                return err(DbError.DivZero)
+            }
+            let r = try rem_checked(lv.i, rv.i) else DbError.DivZero
+            return ok(Types.val_int(r))
+        }
+    }
+    var lf = 0.0
+    var rf = 0.0
+    if lv.tag == VAL_FLOAT {
+        lf = lv.f
+    } else if lv.tag == VAL_INT {
+        lf = int_to_float(lv.i)
+    } else {
+        return err(DbError.Runtime)
+    }
+    if rv.tag == VAL_FLOAT {
+        rf = rv.f
+    } else if rv.tag == VAL_INT {
+        rf = int_to_float(rv.i)
+    } else {
+        return err(DbError.Runtime)
+    }
+    if op == OP_ADD {
+        return ok(Types.val_float(lf + rf))
+    }
+    if op == OP_SUB {
+        return ok(Types.val_float(lf - rf))
+    }
+    if op == OP_MUL {
+        return ok(Types.val_float(lf * rf))
+    }
+    if op == OP_DIV {
+        if rf == 0.0 {
+            return err(DbError.DivZero)
+        }
+        return ok(Types.val_float(lf / rf))
+    }
+    return err(DbError.Runtime)
+}
+
+fn eval_scalar_fn(name: read Bytes, has_arg: Bool, arg: read SqlVal) -> Result(SqlVal, DbError) {
+    let nsl = try bytes_slice(read name, 0, bytes_len(read name)) else DbError.Runtime
+    if Str.eq_ci(nsl, str_slice("VERSION")) {
+        return ok(Types.val_text("PostgreSQL 16.0 (raindb 0.1.0 on Rain 0.9.1)"))
+    }
+    if Str.eq_ci(nsl, str_slice("CURRENT_DATABASE")) {
+        return ok(Types.val_text("raindb"))
+    }
+    if Str.eq_ci(nsl, str_slice("CURRENT_SCHEMA")) {
+        return ok(Types.val_text("public"))
+    }
+    if Str.eq_ci(nsl, str_slice("LENGTH")) and has_arg {
+        if arg.tag == VAL_NULL {
+            return ok(Types.val_null())
+        }
+        if arg.tag == VAL_TEXT {
+            return ok(Types.val_int(bytes_len(read arg.s)))
+        }
+        return err(DbError.Runtime)
+    }
+    if Str.eq_ci(nsl, str_slice("ABS")) and has_arg {
+        if arg.tag == VAL_NULL {
+            return ok(Types.val_null())
+        }
+        if arg.tag == VAL_INT {
+            if arg.i < 0 {
+                let neg = try sub_checked(0, arg.i) else DbError.Runtime
+                return ok(Types.val_int(neg))
+            }
+            return ok(Types.val_int(arg.i))
+        }
+        if arg.tag == VAL_FLOAT {
+            return ok(Types.val_float(float_abs(arg.f)))
+        }
+        return err(DbError.Runtime)
+    }
+    return err(DbError.Runtime)
+}
+
+fn eval_expr(
+    exprs: read List(ExprNode),
+    eid: Int,
+    cols: read List(ColDef),
+    row: read List(SqlVal),
+    depth: Int
+) -> Result(SqlVal, DbError) {
+    if depth >= 64 or eid < 0 or eid >= list_len(read exprs) {
+        return err(DbError.Runtime)
+    }
+    let nd = try list_get(read exprs, eid) else DbError.Runtime
+    if nd.kind == EX_NULL {
+        return ok(Types.val_null())
+    }
+    if nd.kind == EX_INT {
+        return ok(Types.val_int(nd.i))
+    }
+    if nd.kind == EX_FLOAT {
+        return ok(Types.val_float(nd.f))
+    }
+    if nd.kind == EX_STR {
+        let cp = try bytes_clone(read nd.s) else DbError.Oom
+        return ok(Types.val_text(take cp))
+    }
+    if nd.kind == EX_BOOL {
+        return ok(Types.val_bool(nd.b))
+    }
+    if nd.kind == EX_COL {
+        let csl = try bytes_slice(read nd.s, 0, bytes_len(read nd.s)) else DbError.Runtime
+        let idx = Catalog.find_col_idx(read cols, csl)
+        if idx < 0 or idx >= list_len(read row) {
+            return err(DbError.NotFound)
+        }
+        let v = try list_get(read row, idx) else DbError.Runtime
+        return Types.clone_val(read v)
+    }
+    if nd.kind == EX_IS_NULL {
+        let lv = try eval_expr(read exprs, nd.left, read cols, read row, depth +% 1)
+        return ok(Types.val_bool(lv.tag == VAL_NULL))
+    }
+    if nd.kind == EX_IS_NOT_NULL {
+        let lv = try eval_expr(read exprs, nd.left, read cols, read row, depth +% 1)
+        return ok(Types.val_bool(lv.tag != VAL_NULL))
+    }
+    if nd.kind == EX_UNARY {
+        let lv = try eval_expr(read exprs, nd.left, read cols, read row, depth +% 1)
+        if lv.tag == VAL_NULL {
+            return ok(Types.val_null())
+        }
+        if nd.op == OP_NEG {
+            if lv.tag == VAL_INT {
+                let r = try sub_checked(0, lv.i) else DbError.Runtime
+                return ok(Types.val_int(r))
+            }
+            if lv.tag == VAL_FLOAT {
+                return ok(Types.val_float(0.0 - lv.f))
+            }
+            return err(DbError.Runtime)
+        }
+        if nd.op == OP_NOT {
+            if lv.tag == VAL_BOOL {
+                return ok(Types.val_bool(not lv.b))
+            }
+            return err(DbError.Runtime)
+        }
+        return err(DbError.Runtime)
+    }
+    if nd.kind == EX_FN {
+        if nd.left >= 0 {
+            let av = try eval_expr(read exprs, nd.left, read cols, read row, depth +% 1)
+            return eval_scalar_fn(read nd.s, true, read av)
+        }
+        let nv = Types.val_null()
+        return eval_scalar_fn(read nd.s, false, read nv)
+    }
+    if nd.kind == EX_BINARY {
+        let lv = try eval_expr(read exprs, nd.left, read cols, read row, depth +% 1)
+        let rv = try eval_expr(read exprs, nd.right, read cols, read row, depth +% 1)
+        if nd.op == OP_AND {
+            if (lv.tag == VAL_BOOL and not lv.b) or (rv.tag == VAL_BOOL and not rv.b) {
+                return ok(Types.val_bool(false))
+            }
+            if lv.tag == VAL_NULL or rv.tag == VAL_NULL {
+                return ok(Types.val_null())
+            }
+            if lv.tag == VAL_BOOL and rv.tag == VAL_BOOL {
+                return ok(Types.val_bool(lv.b and rv.b))
+            }
+            return err(DbError.Runtime)
+        }
+        if nd.op == OP_OR {
+            if (lv.tag == VAL_BOOL and lv.b) or (rv.tag == VAL_BOOL and rv.b) {
+                return ok(Types.val_bool(true))
+            }
+            if lv.tag == VAL_NULL or rv.tag == VAL_NULL {
+                return ok(Types.val_null())
+            }
+            if lv.tag == VAL_BOOL and rv.tag == VAL_BOOL {
+                return ok(Types.val_bool(lv.b or rv.b))
+            }
+            return err(DbError.Runtime)
+        }
+        if nd.op >= OP_ADD and nd.op <= OP_MOD {
+            return eval_arith(nd.op, read lv, read rv)
+        }
+        if lv.tag == VAL_NULL or rv.tag == VAL_NULL {
+            return ok(Types.val_null())
+        }
+        if nd.op == OP_LIKE {
+            if lv.tag != VAL_TEXT or rv.tag != VAL_TEXT {
+                return err(DbError.Runtime)
+            }
+            return ok(Types.val_bool(like_bytes(read lv.s, read rv.s)))
+        }
+        let c = Types.val_cmp(read lv, read rv)
+        if nd.op == OP_EQ {
+            return ok(Types.val_bool(c == 0))
+        }
+        if nd.op == OP_NEQ {
+            return ok(Types.val_bool(c != 0))
+        }
+        if nd.op == OP_LT {
+            return ok(Types.val_bool(c < 0))
+        }
+        if nd.op == OP_LE {
+            return ok(Types.val_bool(c <= 0))
+        }
+        if nd.op == OP_GT {
+            return ok(Types.val_bool(c > 0))
+        }
+        if nd.op == OP_GE {
+            return ok(Types.val_bool(c >= 0))
+        }
+    }
+    return err(DbError.Runtime)
+}
+
+fn eval_where_true(
+    exprs: read List(ExprNode),
+    where_root: Int,
+    cols: read List(ColDef),
+    row: read List(SqlVal)
+) -> Result(Bool, DbError) {
+    if where_root < 0 {
+        return ok(true)
+    }
+    let v = try eval_expr(read exprs, where_root, read cols, read row, 0)
+    if v.tag == VAL_BOOL {
+        return ok(v.b)
+    }
+    if v.tag == VAL_NULL {
+        return ok(false)
+    }
+    return err(DbError.Runtime)
+}
+
+fn detect_pk_point_lookup(
+    exprs: read List(ExprNode),
+    where_root: Int,
+    cols: read List(ColDef),
+    pk_col: Int
+) -> Result(Int, DbError) {
+    if where_root < 0 or pk_col < 0 or pk_col >= list_len(read cols) {
+        return err(DbError.NotFound)
+    }
+    let pk_def = try list_get(read cols, pk_col) else DbError.NotFound
+    if pk_def.col_type != COL_INT {
+        return err(DbError.NotFound)
+    }
+    let nd = try list_get(read exprs, where_root) else DbError.NotFound
+    if nd.kind != EX_BINARY or nd.op != OP_EQ {
+        return err(DbError.NotFound)
+    }
+    let ln = try list_get(read exprs, nd.left) else DbError.NotFound
+    let rn = try list_get(read exprs, nd.right) else DbError.NotFound
+    let pk_sl = try bytes_slice(read pk_def.name, 0, bytes_len(read pk_def.name)) else DbError.NotFound
+    if ln.kind == EX_COL and rn.kind == EX_INT {
+        let lsl = try bytes_slice(read ln.s, 0, bytes_len(read ln.s)) else DbError.NotFound
+        if Str.eq_ci(lsl, pk_sl) {
+            return ok(rn.i)
+        }
+    }
+    if rn.kind == EX_COL and ln.kind == EX_INT {
+        let rsl = try bytes_slice(read rn.s, 0, bytes_len(read rn.s)) else DbError.NotFound
+        if Str.eq_ci(rsl, pk_sl) {
+            return ok(ln.i)
+        }
+    }
+    return err(DbError.NotFound)
+}
+
+fn fetch_candidate_rows(
+    p: inout Pager,
+    tm: read TableMeta,
+    cols: read List(ColDef),
+    exprs: read List(ExprNode),
+    where_root: Int,
+    out: inout List(KvEntry)
+) -> Result(Bool, DbError) with Files {
+    list_clear(inout out)
+    match detect_pk_point_lookup(read exprs, where_root, read cols, tm.pk_col) {
+        ok(pk_val) => {
+            match BTree.get_key(inout p, tm.root_page, pk_val) {
+                ok(payload) => {
+                    _ = try list_push(inout out, KvEntry { key: pk_val, val: payload }) else DbError.Oom
+                }
+                err(e) => {
+                    if not Eq.eq(read e, read DbError.NotFound) {
+                        return err(e)
+                    }
+                }
+            }
+            return ok(true)
+        }
+        err(_) => {
+            try BTree.scan_all(inout p, tm.root_page, inout out)
+            return ok(false)
+        }
+    }
+}
+
+fn has_agg_in_proj(proj_roots: read List(Int), exprs: read List(ExprNode)) -> Result(Bool, DbError) {
+    let pn = list_len(read proj_roots)
+    var i = 0
+    while i < pn {
+        let eid = try list_get(read proj_roots, i) else DbError.Oom
+        let nd = try list_get(read exprs, eid) else DbError.Oom
+        if nd.kind == EX_AGG {
+            return ok(true)
+        }
+        i = i +% 1
+    }
+    return ok(false)
+}
+
+fn infer_expr_oid(exprs: read List(ExprNode), eid: Int, cols: read List(ColDef)) -> Result(Int, DbError) {
+    if eid < 0 or eid >= list_len(read exprs) {
+        return ok(25)
+    }
+    let nd = try list_get(read exprs, eid) else DbError.Oom
+    if nd.kind == EX_INT {
+        return ok(20)
+    }
+    if nd.kind == EX_FLOAT {
+        return ok(701)
+    }
+    if nd.kind == EX_BOOL or nd.kind == EX_IS_NULL or nd.kind == EX_IS_NOT_NULL {
+        return ok(16)
+    }
+    if nd.kind == EX_COL {
+        let csl = try bytes_slice(read nd.s, 0, bytes_len(read nd.s)) else DbError.Oom
+        let idx = Catalog.find_col_idx(read cols, csl)
+        if idx >= 0 and idx < list_len(read cols) {
+            let cd = try list_get(read cols, idx) else DbError.Oom
+            return ok(Types.col_type_pg_oid(cd.col_type))
+        }
+    }
+    if nd.kind == EX_AGG {
+        if nd.op == AGG_COUNT {
+            return ok(20)
+        }
+        if nd.op == AGG_AVG {
+            return ok(701)
+        }
+        return infer_expr_oid(read exprs, nd.left, read cols)
+    }
+    return ok(25)
+}
+
+fn exec_select_agg(
+    proj_roots: read List(Int),
+    names: read List(Bytes),
+    exprs: read List(ExprNode),
+    cols: read List(ColDef),
+    matched_kvs: read List(KvEntry),
+    qr: inout QueryResult
+) -> Result(Unit, DbError) {
+    let pn = list_len(read proj_roots)
+    let rn = list_len(read matched_kvs)
+    var pi = 0
+    while pi < pn {
+        let alias = try list_get(read names, pi) else DbError.Oom
+        let eid = try list_get(read proj_roots, pi) else DbError.Oom
+        let oid = try infer_expr_oid(read exprs, eid, read cols)
+        _ = try list_push(inout qr.col_names, alias) else DbError.Oom
+        _ = try list_push(inout qr.col_oids, oid) else DbError.Oom
+        let nd = try list_get(read exprs, eid) else DbError.Oom
+        if nd.kind != EX_AGG {
+            return err(DbError.Syntax)
+        }
+        var count_n = 0
+        var has_val = false
+        var sum_is_float = false
+        var sum_i = 0
+        var sum_f = 0.0
+        var best = Types.val_null()
+        with var row = try list_new(SqlVal, 8) else DbError.Oom {
+            var r = 0
+            while r < rn {
+                let kv = try list_get(read matched_kvs, r) else DbError.Oom
+                try BTree.decode_row(read kv.val, inout row)
+                if nd.op == AGG_COUNT and nd.left < 0 {
+                    count_n = count_n +% 1
+                } else {
+                    let v = try eval_expr(read exprs, nd.left, read cols, read row, 0)
+                    if v.tag != VAL_NULL {
+                        count_n = count_n +% 1
+                        if nd.op == AGG_SUM or nd.op == AGG_AVG {
+                            if v.tag == VAL_INT {
+                                sum_i = sum_i +% v.i
+                                sum_f = sum_f + int_to_float(v.i)
+                            } else if v.tag == VAL_FLOAT {
+                                sum_is_float = true
+                                sum_f = sum_f + v.f
+                            } else {
+                                return err(DbError.Runtime)
+                            }
+                            has_val = true
+                        } else if nd.op == AGG_MIN {
+                            if not has_val or Types.val_cmp(read v, read best) < 0 {
+                                best = try Types.clone_val(read v)
+                                has_val = true
+                            }
+                        } else if nd.op == AGG_MAX {
+                            if not has_val or Types.val_cmp(read v, read best) > 0 {
+                                best = try Types.clone_val(read v)
+                                has_val = true
+                            }
+                        }
+                    }
+                }
+                r = r +% 1
+            }
+        } close list_free(take row)
+        if nd.op == AGG_COUNT {
+            _ = try list_push(inout qr.cells, Types.val_int(count_n)) else DbError.Oom
+        } else if not has_val {
+            _ = try list_push(inout qr.cells, Types.val_null()) else DbError.Oom
+        } else if nd.op == AGG_SUM {
+            if sum_is_float {
+                _ = try list_push(inout qr.cells, Types.val_float(sum_f)) else DbError.Oom
+            } else {
+                _ = try list_push(inout qr.cells, Types.val_int(sum_i)) else DbError.Oom
+            }
+        } else if nd.op == AGG_AVG {
+            _ = try list_push(inout qr.cells, Types.val_float(sum_f / int_to_float(count_n))) else DbError.Oom
+        } else {
+            _ = try list_push(inout qr.cells, best) else DbError.Oom
+        }
+        pi = pi +% 1
+    }
+    qr.row_count = 1
+    qr.has_rows = true
+    qr.cmd_tag = try make_tag_count(str_slice("SELECT "), 1)
+    return ok(())
+}
+
+fn exec_select(
+    p: inout Pager,
+    m: read StmtMeta,
+    names: read List(Bytes),
+    exprs: read List(ExprNode),
+    proj_roots: read List(Int),
+    qr: inout QueryResult
+) -> Result(Unit, DbError) with Files {
+    if not m.has_from {
+        with var empty_cols = try list_new(ColDef, 1) else DbError.Oom {
+            with var empty_row = try list_new(SqlVal, 1) else DbError.Oom {
+                let pn = list_len(read proj_roots)
+                var pi = 0
+                while pi < pn {
+                    let alias = try list_get(read names, pi) else DbError.Oom
+                    let eid = try list_get(read proj_roots, pi) else DbError.Oom
+                    let v = try eval_expr(read exprs, eid, read empty_cols, read empty_row, 0)
+                    let oid = try infer_expr_oid(read exprs, eid, read empty_cols)
+                    _ = try list_push(inout qr.col_names, alias) else DbError.Oom
+                    _ = try list_push(inout qr.col_oids, oid) else DbError.Oom
+                    _ = try list_push(inout qr.cells, v) else DbError.Oom
+                    pi = pi +% 1
+                }
+            } close list_free(take empty_row)
+        } close list_free(take empty_cols)
+        qr.row_count = 1
+        qr.has_rows = true
+        qr.cmd_tag = try make_tag_count(str_slice("SELECT "), 1)
+        return ok(())
+    }
+    let tsl = try bytes_slice(read m.table_name, 0, bytes_len(read m.table_name)) else DbError.NotFound
+    let tm = try Catalog.find_table(inout p, tsl)
+    with var cols = try list_new(ColDef, 8) else DbError.Oom {
+        try Catalog.decode_cols(read tm, inout cols)
+        with var cands = try list_new(KvEntry, 32) else DbError.Oom {
+            _ = try fetch_candidate_rows(inout p, read tm, read cols, read exprs, m.where_root, inout cands)
+            with var matched = try list_new(KvEntry, 32) else DbError.Oom {
+                with var row = try list_new(SqlVal, 8) else DbError.Oom {
+                    let cn = list_len(read cands)
+                    var ci = 0
+                    while ci < cn {
+                        let kv = try list_get(read cands, ci) else DbError.Oom
+                        try BTree.decode_row(read kv.val, inout row)
+                        if try eval_where_true(read exprs, m.where_root, read cols, read row) {
+                            _ = try list_push(inout matched, kv) else DbError.Oom
+                        }
+                        ci = ci +% 1
+                    }
+                } close list_free(take row)
+                if not m.select_star and (try has_agg_in_proj(read proj_roots, read exprs)) {
+                    try exec_select_agg(read proj_roots, read names, read exprs, read cols, read matched, inout qr)
+                    return ok(())
+                }
+                let mn = list_len(read matched)
+                with var order_idx = try list_new(Int, mn +% 1) else DbError.Oom {
+                    if m.has_order {
+                        let osl = try bytes_slice(read m.order_col, 0, bytes_len(read m.order_col)) else DbError.NotFound
+                        let ocol = Catalog.find_col_idx(read cols, osl)
+                        if ocol < 0 {
+                            return err(DbError.NotFound)
+                        }
+                        with var skeys = try list_new(SortKeyRow, mn +% 1) else DbError.Oom {
+                            with var row = try list_new(SqlVal, 8) else DbError.Oom {
+                                var r = 0
+                                while r < mn {
+                                    let kv = try list_get(read matched, r) else DbError.Oom
+                                    try BTree.decode_row(read kv.val, inout row)
+                                    let kv_col = try list_get(read row, ocol) else DbError.Runtime
+                                    _ = try list_push(inout skeys, SortKeyRow { key: kv_col, row_idx: r, desc: m.order_desc }) else DbError.Oom
+                                    r = r +% 1
+                                }
+                            } close list_free(take row)
+                            Sort.sort_list(inout skeys)
+                            var si = 0
+                            while si < mn {
+                                let sk = try list_get(read skeys, si) else DbError.Oom
+                                _ = try list_push(inout order_idx, sk.row_idx) else DbError.Oom
+                                si = si +% 1
+                            }
+                        } close list_free(take skeys)
+                    } else {
+                        var r = 0
+                        while r < mn {
+                            _ = try list_push(inout order_idx, r) else DbError.Oom
+                            r = r +% 1
+                        }
+                    }
+                    if m.select_star {
+                        let col_n = list_len(read cols)
+                        var ci = 0
+                        while ci < col_n {
+                            let cd = try list_get(read cols, ci) else DbError.Oom
+                            _ = try list_push(inout qr.col_names, cd.name) else DbError.Oom
+                            _ = try list_push(inout qr.col_oids, Types.col_type_pg_oid(cd.col_type)) else DbError.Oom
+                            ci = ci +% 1
+                        }
+                    } else {
+                        let pn = list_len(read proj_roots)
+                        var pi = 0
+                        while pi < pn {
+                            let alias = try list_get(read names, pi) else DbError.Oom
+                            let eid = try list_get(read proj_roots, pi) else DbError.Oom
+                            let oid = try infer_expr_oid(read exprs, eid, read cols)
+                            _ = try list_push(inout qr.col_names, alias) else DbError.Oom
+                            _ = try list_push(inout qr.col_oids, oid) else DbError.Oom
+                            pi = pi +% 1
+                        }
+                    }
+                    var start = 0
+                    if m.has_offset {
+                        start = m.offset_n
+                    }
+                    var end = mn
+                    if m.has_limit {
+                        let cand_end = start +% m.limit_n
+                        if cand_end < end {
+                            end = cand_end
+                        }
+                    }
+                    if start > mn {
+                        start = mn
+                    }
+                    var emitted = 0
+                    with var row = try list_new(SqlVal, 8) else DbError.Oom {
+                        var pos = start
+                        while pos < end {
+                            let ridx = try list_get(read order_idx, pos) else DbError.Oom
+                            let kv = try list_get(read matched, ridx) else DbError.Oom
+                            try BTree.decode_row(read kv.val, inout row)
+                            if m.select_star {
+                                let col_n = list_len(read cols)
+                                var ci = 0
+                                while ci < col_n {
+                                    let v = try list_get(read row, ci) else DbError.Oom
+                                    _ = try list_push(inout qr.cells, v) else DbError.Oom
+                                    ci = ci +% 1
+                                }
+                            } else {
+                                let pn = list_len(read proj_roots)
+                                var pi = 0
+                                while pi < pn {
+                                    let eid = try list_get(read proj_roots, pi) else DbError.Oom
+                                    let v = try eval_expr(read exprs, eid, read cols, read row, 0)
+                                    _ = try list_push(inout qr.cells, v) else DbError.Oom
+                                    pi = pi +% 1
+                                }
+                            }
+                            emitted = emitted +% 1
+                            pos = pos +% 1
+                        }
+                    } close list_free(take row)
+                    qr.row_count = emitted
+                    qr.has_rows = true
+                    qr.cmd_tag = try make_tag_count(str_slice("SELECT "), emitted)
+                } close list_free(take order_idx)
+            } close list_free(take matched)
+        } close list_free(take cands)
+    } close list_free(take cols)
+    return ok(())
+}
+
+fn exec_explain(p: inout Pager, m: read StmtMeta, exprs: read List(ExprNode), qr: inout QueryResult) -> Result(Unit, DbError) with Files {
+    _ = try list_push(inout qr.col_names, "QUERY PLAN") else DbError.Oom
+    _ = try list_push(inout qr.col_oids, 25) else DbError.Oom
+    with var plan = try buf_new(128) else DbError.Oom {
+        if m.kind == STMT_SELECT and m.has_from {
+            let tsl = try bytes_slice(read m.table_name, 0, bytes_len(read m.table_name)) else DbError.NotFound
+            let tm = try Catalog.find_table(inout p, tsl)
+            with var cols = try list_new(ColDef, 8) else DbError.Oom {
+                try Catalog.decode_cols(read tm, inout cols)
+                match detect_pk_point_lookup(read exprs, m.where_root, read cols, tm.pk_col) {
+                    ok(pkv) => {
+                        try buf_append_bytes(inout plan, "IndexScan on ") else DbError.Oom
+                        try buf_append_bytes(inout plan, read tm.name) else DbError.Oom
+                        try buf_append_bytes(inout plan, " (pk = ") else DbError.Oom
+                        try buf_append_int(inout plan, pkv) else DbError.Oom
+                        try buf_append_bytes(inout plan, ")") else DbError.Oom
+                    }
+                    err(_) => {
+                        try buf_append_bytes(inout plan, "SeqScan on ") else DbError.Oom
+                        try buf_append_bytes(inout plan, read tm.name) else DbError.Oom
+                        if m.where_root >= 0 {
+                            try buf_append_bytes(inout plan, " -> Filter") else DbError.Oom
+                        }
+                    }
+                }
+                if m.has_order {
+                    try buf_append_bytes(inout plan, " -> Sort(") else DbError.Oom
+                    try buf_append_bytes(inout plan, read m.order_col) else DbError.Oom
+                    try buf_append_bytes(inout plan, ")") else DbError.Oom
+                }
+                if m.has_limit {
+                    try buf_append_bytes(inout plan, " -> Limit(") else DbError.Oom
+                    try buf_append_int(inout plan, m.limit_n) else DbError.Oom
+                    try buf_append_bytes(inout plan, ")") else DbError.Oom
+                }
+            } close list_free(take cols)
+        } else {
+            try buf_append_bytes(inout plan, "DirectExec") else DbError.Oom
+        }
+        let psl = try buf_slice(read plan, 0, buf_len(read plan)) else DbError.Oom
+        let pb = try bytes_from_slice(psl) else DbError.Oom
+        _ = try list_push(inout qr.cells, Types.val_text(take pb)) else DbError.Oom
+    } close buf_free(take plan)
+    qr.row_count = 1
+    qr.has_rows = true
+    qr.cmd_tag = "EXPLAIN"
+    return ok(())
+}
+
+fn exec_insert_inner(
+    p: inout Pager,
+    m: read StmtMeta,
+    names: read List(Bytes),
+    exprs: read List(ExprNode),
+    insert_roots: read List(Int),
+    qr: inout QueryResult
+) -> Result(Unit, DbError) with Files {
+    let tsl = try bytes_slice(read m.table_name, 0, bytes_len(read m.table_name)) else DbError.NotFound
+    var tm = try Catalog.find_table(inout p, tsl)
+    with var cols = try list_new(ColDef, 8) else DbError.Oom {
+        try Catalog.decode_cols(read tm, inout cols)
+        let col_n = list_len(read cols)
+        let explicit_cols = list_len(read names)
+        if explicit_cols > 0 and explicit_cols != m.insert_width {
+            return err(DbError.Syntax)
+        }
+        if explicit_cols == 0 and m.insert_width != col_n {
+            return err(DbError.Syntax)
+        }
+        with var col_map = try list_new(Int, m.insert_width +% 1) else DbError.Oom {
+            if explicit_cols > 0 {
+                var i = 0
+                while i < explicit_cols {
+                    let cn = try list_get(read names, i) else DbError.Oom
+                    let csl = try bytes_slice(read cn, 0, bytes_len(read cn)) else DbError.NotFound
+                    let idx = Catalog.find_col_idx(read cols, csl)
+                    if idx < 0 {
+                        return err(DbError.NotFound)
+                    }
+                    _ = try list_push(inout col_map, idx) else DbError.Oom
+                    i = i +% 1
+                }
+            } else {
+                var i = 0
+                while i < col_n {
+                    _ = try list_push(inout col_map, i) else DbError.Oom
+                    i = i +% 1
+                }
+            }
+            let total_exprs = list_len(read insert_roots)
+            var inserted = 0
+            with var empty_row = try list_new(SqlVal, 1) else DbError.Oom {
+                var off = 0
+                while off < total_exprs {
+                    with var row = try list_new(SqlVal, col_n) else DbError.Oom {
+                        var ci = 0
+                        while ci < col_n {
+                            _ = try list_push(inout row, Types.val_null()) else DbError.Oom
+                            ci = ci +% 1
+                        }
+                        var vi = 0
+                        while vi < m.insert_width {
+                            let eid = try list_get(read insert_roots, off +% vi) else DbError.Oom
+                            let raw_v = try eval_expr(read exprs, eid, read cols, read empty_row, 0)
+                            let tidx = try list_get(read col_map, vi) else DbError.Oom
+                            let cd = try list_get(read cols, tidx) else DbError.Oom
+                            let cv = try coerce_val(read raw_v, cd.col_type, cd.not_null)
+                            try list_set(inout row, tidx, cv) else DbError.Oom
+                            vi = vi +% 1
+                        }
+                        var c2 = 0
+                        while c2 < col_n {
+                            let cd = try list_get(read cols, c2) else DbError.Oom
+                            let rv = try list_get(read row, c2) else DbError.Oom
+                            if cd.not_null and rv.tag == VAL_NULL {
+                                return err(DbError.Constraint)
+                            }
+                            c2 = c2 +% 1
+                        }
+                        var row_key = tm.next_rowid
+                        var reject_dup = false
+                        if tm.pk_col >= 0 {
+                            let pkv = try list_get(read row, tm.pk_col) else DbError.Constraint
+                            if pkv.tag != VAL_INT {
+                                return err(DbError.Constraint)
+                            }
+                            row_key = pkv.i
+                            reject_dup = true
+                            if row_key >= tm.next_rowid {
+                                tm.next_rowid = row_key +% 1
+                            }
+                        } else {
+                            tm.next_rowid = tm.next_rowid +% 1
+                        }
+                        let enc = try BTree.encode_row(read row)
+                        tm.root_page = try BTree.put_key(inout p, tm.root_page, row_key, read enc, reject_dup)
+                        inserted = inserted +% 1
+                    } close list_free(take row)
+                    off = off +% m.insert_width
+                }
+            } close list_free(take empty_row)
+            try Catalog.update_table_meta(inout p, read tm)
+            qr.cmd_tag = try make_tag_count(str_slice("INSERT 0 "), inserted)
+        } close list_free(take col_map)
+    } close list_free(take cols)
+    return ok(())
+}
+
+fn exec_update_inner(
+    p: inout Pager,
+    m: read StmtMeta,
+    names: read List(Bytes),
+    exprs: read List(ExprNode),
+    update_roots: read List(Int),
+    qr: inout QueryResult
+) -> Result(Unit, DbError) with Files {
+    let tsl = try bytes_slice(read m.table_name, 0, bytes_len(read m.table_name)) else DbError.NotFound
+    var tm = try Catalog.find_table(inout p, tsl)
+    with var cols = try list_new(ColDef, 8) else DbError.Oom {
+        try Catalog.decode_cols(read tm, inout cols)
+        let un = list_len(read update_roots)
+        with var target_cols = try list_new(Int, un +% 1) else DbError.Oom {
+            var ui = 0
+            while ui < un {
+                let cn = try list_get(read names, ui) else DbError.Oom
+                let csl = try bytes_slice(read cn, 0, bytes_len(read cn)) else DbError.NotFound
+                let idx = Catalog.find_col_idx(read cols, csl)
+                if idx < 0 {
+                    return err(DbError.NotFound)
+                }
+                _ = try list_push(inout target_cols, idx) else DbError.Oom
+                ui = ui +% 1
+            }
+            with var cands = try list_new(KvEntry, 32) else DbError.Oom {
+                _ = try fetch_candidate_rows(inout p, read tm, read cols, read exprs, m.where_root, inout cands)
+                var updated = 0
+                let cn = list_len(read cands)
+                with var row = try list_new(SqlVal, 8) else DbError.Oom {
+                    var i = 0
+                    while i < cn {
+                        let kv = try list_get(read cands, i) else DbError.Oom
+                        try BTree.decode_row(read kv.val, inout row)
+                        if try eval_where_true(read exprs, m.where_root, read cols, read row) {
+                            var new_key = kv.key
+                            var k_changed = false
+                            with var new_row = try list_new(SqlVal, list_len(read row)) else DbError.Oom {
+                                var rci = 0
+                                while rci < list_len(read row) {
+                                    let ov = try list_get(read row, rci) else DbError.Oom
+                                    _ = try list_push(inout new_row, ov) else DbError.Oom
+                                    rci = rci +% 1
+                                }
+                                var uj = 0
+                                while uj < un {
+                                    let tidx = try list_get(read target_cols, uj) else DbError.Oom
+                                    let eid = try list_get(read update_roots, uj) else DbError.Oom
+                                    let ev = try eval_expr(read exprs, eid, read cols, read row, 0)
+                                    let cd = try list_get(read cols, tidx) else DbError.Oom
+                                    let cv = try coerce_val(read ev, cd.col_type, cd.not_null)
+                                    if tidx == tm.pk_col and cv.tag == VAL_INT and cv.i != kv.key {
+                                        new_key = cv.i
+                                        k_changed = true
+                                    }
+                                    try list_set(inout new_row, tidx, cv) else DbError.Oom
+                                    uj = uj +% 1
+                                }
+                                let enc = try BTree.encode_row(read new_row)
+                                if k_changed {
+                                    _ = try BTree.delete_key(inout p, tm.root_page, kv.key)
+                                    tm.root_page = try BTree.put_key(inout p, tm.root_page, new_key, read enc, true)
+                                } else {
+                                    tm.root_page = try BTree.put_key(inout p, tm.root_page, kv.key, read enc, false)
+                                }
+                                updated = updated +% 1
+                            } close list_free(take new_row)
+                        }
+                        i = i +% 1
+                    }
+                } close list_free(take row)
+                try Catalog.update_table_meta(inout p, read tm)
+                qr.cmd_tag = try make_tag_count(str_slice("UPDATE "), updated)
+            } close list_free(take cands)
+        } close list_free(take target_cols)
+    } close list_free(take cols)
+    return ok(())
+}
+
+fn exec_delete_inner(
+    p: inout Pager,
+    m: read StmtMeta,
+    exprs: read List(ExprNode),
+    qr: inout QueryResult
+) -> Result(Unit, DbError) with Files {
+    let tsl = try bytes_slice(read m.table_name, 0, bytes_len(read m.table_name)) else DbError.NotFound
+    let tm = try Catalog.find_table(inout p, tsl)
+    with var cols = try list_new(ColDef, 8) else DbError.Oom {
+        try Catalog.decode_cols(read tm, inout cols)
+        with var cands = try list_new(KvEntry, 32) else DbError.Oom {
+            _ = try fetch_candidate_rows(inout p, read tm, read cols, read exprs, m.where_root, inout cands)
+            var deleted = 0
+            let cn = list_len(read cands)
+            with var row = try list_new(SqlVal, 8) else DbError.Oom {
+                var i = 0
+                while i < cn {
+                    let kv = try list_get(read cands, i) else DbError.Oom
+                    try BTree.decode_row(read kv.val, inout row)
+                    if try eval_where_true(read exprs, m.where_root, read cols, read row) {
+                        if try BTree.delete_key(inout p, tm.root_page, kv.key) {
+                            deleted = deleted +% 1
+                        }
+                    }
+                    i = i +% 1
+                }
+            } close list_free(take row)
+            qr.cmd_tag = try make_tag_count(str_slice("DELETE "), deleted)
+        } close list_free(take cands)
+    } close list_free(take cols)
+    return ok(())
+}
+
+fn exec_show_tables(p: inout Pager, qr: inout QueryResult) -> Result(Unit, DbError) with Files {
+    _ = try list_push(inout qr.col_names, "table_name") else DbError.Oom
+    _ = try list_push(inout qr.col_oids, 25) else DbError.Oom
+    with var all = try list_new(TableMeta, 16) else DbError.Oom {
+        try Catalog.list_tables(inout p, inout all)
+        let n = list_len(read all)
+        var i = 0
+        while i < n {
+            let tm = try list_get(read all, i) else DbError.Oom
+            _ = try list_push(inout qr.cells, Types.val_text(take tm.name)) else DbError.Oom
+            i = i +% 1
+        }
+        qr.row_count = n
+        qr.has_rows = true
+        qr.cmd_tag = try make_tag_count(str_slice("SELECT "), n)
+    } close list_free(take all)
+    return ok(())
+}
+
+fn exec_mutating(
+    p: inout Pager,
+    m: read StmtMeta,
+    st: read ParsedStmt,
+    in_explicit_txn: Bool,
+    qr: inout QueryResult
+) -> Result(Unit, DbError) with Files {
+    if not in_explicit_txn {
+        Pager.begin_txn(inout p)
+    }
+    var res: Result(Unit, DbError) = ok(())
+    if m.kind == STMT_CREATE_TABLE {
+        with var cols = try list_new(ColDef, 8) else DbError.Oom {
+            try SqlParse.stmt_cols_copy(read st, inout cols)
+            match Catalog.create_table(inout p, read m.table_name, read cols, m.if_flag) {
+                ok(_) => {
+                    qr.cmd_tag = "CREATE TABLE"
+                }
+                err(e) => {
+                    res = err(e)
+                }
+            }
+        } close list_free(take cols)
+    } else if m.kind == STMT_DROP_TABLE {
+        let tsl = try bytes_slice(read m.table_name, 0, bytes_len(read m.table_name)) else DbError.NotFound
+        match Catalog.drop_table(inout p, tsl, m.if_flag) {
+            ok(_) => {
+                qr.cmd_tag = "DROP TABLE"
+            }
+            err(e) => {
+                res = err(e)
+            }
+        }
+    } else if m.kind == STMT_INSERT {
+        with var names = try list_new(Bytes, 8) else DbError.Oom {
+            with var exprs = try list_new(ExprNode, 16) else DbError.Oom {
+                with var iroots = try list_new(Int, 16) else DbError.Oom {
+                    try SqlParse.stmt_names_copy(read st, inout names)
+                    try SqlParse.stmt_exprs_copy(read st, inout exprs)
+                    try SqlParse.stmt_ints_copy(read st, 1, inout iroots)
+                    res = exec_insert_inner(inout p, read m, read names, read exprs, read iroots, inout qr)
+                } close list_free(take iroots)
+            } close list_free(take exprs)
+        } close list_free(take names)
+    } else if m.kind == STMT_UPDATE {
+        with var names = try list_new(Bytes, 8) else DbError.Oom {
+            with var exprs = try list_new(ExprNode, 16) else DbError.Oom {
+                with var uroots = try list_new(Int, 8) else DbError.Oom {
+                    try SqlParse.stmt_names_copy(read st, inout names)
+                    try SqlParse.stmt_exprs_copy(read st, inout exprs)
+                    try SqlParse.stmt_ints_copy(read st, 2, inout uroots)
+                    res = exec_update_inner(inout p, read m, read names, read exprs, read uroots, inout qr)
+                } close list_free(take uroots)
+            } close list_free(take exprs)
+        } close list_free(take names)
+    } else if m.kind == STMT_DELETE {
+        with var exprs = try list_new(ExprNode, 16) else DbError.Oom {
+            try SqlParse.stmt_exprs_copy(read st, inout exprs)
+            res = exec_delete_inner(inout p, read m, read exprs, inout qr)
+        } close list_free(take exprs)
+    }
+    match res {
+        ok(_) => {
+            if not in_explicit_txn {
+                match Pager.commit_txn(inout p) {
+                    ok(_) => {
+                        return ok(())
+                    }
+                    err(e) => {
+                        Pager.rollback_txn(inout p)
+                        return err(e)
+                    }
+                }
+            }
+            return ok(())
+        }
+        err(e) => {
+            if not in_explicit_txn {
+                Pager.rollback_txn(inout p)
+            }
+            return err(e)
+        }
+    }
+}
+
+fn exec_stmt_into(
+    p: inout Pager,
+    st: read ParsedStmt,
+    in_explicit_txn: inout Bool,
+    qr: inout QueryResult
+) -> Result(Unit, DbError) with Files {
+    let m = try SqlParse.stmt_meta(read st)
+    if m.kind == STMT_EMPTY {
+        qr.is_empty = true
+        return ok(())
+    }
+    if m.is_explain {
+        with var exprs = try list_new(ExprNode, 16) else DbError.Oom {
+            try SqlParse.stmt_exprs_copy(read st, inout exprs)
+            try exec_explain(inout p, read m, read exprs, inout qr)
+        } close list_free(take exprs)
+        return ok(())
+    }
+    if m.kind == STMT_BEGIN {
+        if not in_explicit_txn {
+            Pager.begin_txn(inout p)
+            in_explicit_txn = true
+        }
+        qr.cmd_tag = "BEGIN"
+        return ok(())
+    }
+    if m.kind == STMT_COMMIT {
+        if in_explicit_txn {
+            match Pager.commit_txn(inout p) {
+                ok(_) => {
+                    in_explicit_txn = false
+                }
+                err(e) => {
+                    Pager.rollback_txn(inout p)
+                    in_explicit_txn = false
+                    return err(e)
+                }
+            }
+        }
+        qr.cmd_tag = "COMMIT"
+        return ok(())
+    }
+    if m.kind == STMT_ROLLBACK {
+        if in_explicit_txn {
+            Pager.rollback_txn(inout p)
+            in_explicit_txn = false
+        }
+        qr.cmd_tag = "ROLLBACK"
+        return ok(())
+    }
+    if m.kind == STMT_SET {
+        qr.cmd_tag = "SET"
+        return ok(())
+    }
+    if m.kind == STMT_SHOW_TABLES {
+        return exec_show_tables(inout p, inout qr)
+    }
+    if m.kind == STMT_SELECT {
+        with var names = try list_new(Bytes, 8) else DbError.Oom {
+            with var exprs = try list_new(ExprNode, 16) else DbError.Oom {
+                with var proots = try list_new(Int, 8) else DbError.Oom {
+                    try SqlParse.stmt_names_copy(read st, inout names)
+                    try SqlParse.stmt_exprs_copy(read st, inout exprs)
+                    try SqlParse.stmt_ints_copy(read st, 0, inout proots)
+                    try exec_select(inout p, read m, read names, read exprs, read proots, inout qr)
+                } close list_free(take proots)
+            } close list_free(take exprs)
+        } close list_free(take names)
+        return ok(())
+    }
+    return exec_mutating(inout p, read m, read st, in_explicit_txn, inout qr)
+}
+
+pub fn exec_stmt(
+    p: inout Pager,
+    st: read ParsedStmt,
+    in_explicit_txn: inout Bool
+) -> Result(QueryResult, DbError) with Files {
+    var qr = try new_result()
+    match exec_stmt_into(inout p, read st, inout in_explicit_txn, inout qr) {
+        ok(_) => {
+            return ok(qr)
+        }
+        err(e) => {
+            free_result(take qr)
+            return err(e)
+        }
+    }
+}
+
+pub fn format_val_text(v: read SqlVal, out: inout ByteBuf) -> Result(Bool, DbError) {
+    if v.tag == VAL_NULL {
+        return ok(false)
+    }
+    if v.tag == VAL_INT {
+        try buf_append_int(inout out, v.i) else DbError.Oom
+        return ok(true)
+    }
+    if v.tag == VAL_FLOAT {
+        with var fb = try buf_new(48) else DbError.Oom {
+            try buf_append_float(inout fb, v.f) else DbError.Oom
+            let flen = buf_len(read fb)
+            let fsl = try buf_slice(read fb, 0, flen) else DbError.Oom
+            var end = flen
+            if is_ok(Str.find_byte(fsl, '.', 0)) and not is_ok(Str.find_byte(fsl, 'e', 0)) and not is_ok(Str.find_byte(fsl, 'E', 0)) {
+                while end > 1 and end <= flen {
+                    let ch = try slice_byte_at(fsl, end - 1) else DbError.Oom
+                    if ch == '0' {
+                        end = end - 1
+                    } else {
+                        break
+                    }
+                }
+                if end > 1 and end <= flen {
+                    let last = try slice_byte_at(fsl, end - 1) else DbError.Oom
+                    if last == '.' {
+                        end = end - 1
+                    }
+                }
+            }
+            if end < 0 or end > slice_len(fsl) {
+                return err(DbError.Oom)
+            }
+            try buf_append_slice(inout out, fsl[0 .. end]) else DbError.Oom
+        } close buf_free(take fb)
+        return ok(true)
+    }
+    if v.tag == VAL_TEXT {
+        try buf_append_bytes(inout out, read v.s) else DbError.Oom
+        return ok(true)
+    }
+    if v.b {
+        try buf_push_byte(inout out, 't') else DbError.Oom
+    } else {
+        try buf_push_byte(inout out, 'f') else DbError.Oom
+    }
+    return ok(true)
+}
+
+fn run_sql_one[r](p: inout Pager, sql: Slice(r), in_txn: inout Bool) -> Result(QueryResult, DbError) with Files {
+    with var toks = try list_new(SqlToken, 32) else DbError.Oom {
+        try SqlLex.tokenize(sql, inout toks)
+        var pos = 0
+        with st = try SqlParse.parse_next(read toks, inout pos) {
+            return exec_stmt(inout p, read st, inout in_txn)
+        } close SqlParse.free_parsed_stmt(take st)
+    } close list_free(take toks)
+}
+
+test "sql_eval executes DDL, CRUD, aggregates, ORDER BY, LIMIT, EXPLAIN, and transactional ROLLBACK" {
+    handle Files with MockFiles {
+        let path = "/test_sql.db"
+        with var p = try Pager.open_pager(read path, Types.vopr_config()) else 1 {
+            var in_txn = false
+            with r0 = try run_sql_one(inout p, str_slice("CREATE TABLE users (id INT PRIMARY KEY, name TEXT NOT NULL, score FLOAT)"), inout in_txn) else 2 {
+                expect(bytes_eq(read r0.cmd_tag, "CREATE TABLE"))
+            } close free_result(take r0)
+            with r1 = try run_sql_one(inout p, str_slice("INSERT INTO users VALUES (1, 'alice', 9.5), (2, 'bob', 7.0), (3, 'carol', 8.5)"), inout in_txn) else 3 {
+                expect(bytes_eq(read r1.cmd_tag, "INSERT 0 3"))
+            } close free_result(take r1)
+            with r2 = try run_sql_one(inout p, str_slice("SELECT name, score FROM users WHERE score >= 8.0 ORDER BY score DESC LIMIT 2"), inout in_txn) else 4 {
+                expect_eq(r2.row_count, 2)
+                let c0 = try list_get(read r2.cells, 0) else 5
+                expect(bytes_eq(read c0.s, "alice"))
+                let c2 = try list_get(read r2.cells, 2) else 6
+                expect(bytes_eq(read c2.s, "carol"))
+            } close free_result(take r2)
+            with r3 = try run_sql_one(inout p, str_slice("SELECT COUNT(*), SUM(id), AVG(score) FROM users"), inout in_txn) else 7 {
+                expect_eq(r3.row_count, 1)
+                let cnt = try list_get(read r3.cells, 0) else 8
+                let sum = try list_get(read r3.cells, 1) else 9
+                expect_eq(cnt.i, 3)
+                expect_eq(sum.i, 6)
+            } close free_result(take r3)
+            with r4 = try run_sql_one(inout p, str_slice("EXPLAIN SELECT * FROM users WHERE id = 2"), inout in_txn) else 10 {
+                let pl = try list_get(read r4.cells, 0) else 11
+                expect(bytes_eq(read pl.s, "IndexScan on users (pk = 2)"))
+            } close free_result(take r4)
+            with rb = try run_sql_one(inout p, str_slice("BEGIN"), inout in_txn) else 12 {
+                expect(in_txn)
+            } close free_result(take rb)
+            with ru = try run_sql_one(inout p, str_slice("UPDATE users SET score = 1.0 WHERE id = 1"), inout in_txn) else 13 {
+                expect(bytes_eq(read ru.cmd_tag, "UPDATE 1"))
+            } close free_result(take ru)
+            with rrb = try run_sql_one(inout p, str_slice("ROLLBACK"), inout in_txn) else 14 {
+                expect(not in_txn)
+            } close free_result(take rrb)
+            with r5 = try run_sql_one(inout p, str_slice("SELECT score FROM users WHERE id = 1"), inout in_txn) else 15 {
+                let sc = try list_get(read r5.cells, 0) else 16
+                expect(sc.f > 9.0)
+            } close free_result(take r5)
+        } close Pager.close_pager(take p)
+    }
+}

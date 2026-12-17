@@ -1,0 +1,910 @@
+module SqlParse
+
+import std.Str
+import Types
+import SqlLex
+
+pub const EX_NULL: Int = 0
+pub const EX_INT: Int = 1
+pub const EX_FLOAT: Int = 2
+pub const EX_STR: Int = 3
+pub const EX_BOOL: Int = 4
+pub const EX_COL: Int = 5
+pub const EX_UNARY: Int = 6
+pub const EX_BINARY: Int = 7
+pub const EX_IS_NULL: Int = 8
+pub const EX_IS_NOT_NULL: Int = 9
+pub const EX_AGG: Int = 10
+pub const EX_FN: Int = 11
+pub const OP_OR: Int = 1
+pub const OP_AND: Int = 2
+pub const OP_EQ: Int = 3
+pub const OP_NEQ: Int = 4
+pub const OP_LT: Int = 5
+pub const OP_LE: Int = 6
+pub const OP_GT: Int = 7
+pub const OP_GE: Int = 8
+pub const OP_LIKE: Int = 9
+pub const OP_ADD: Int = 10
+pub const OP_SUB: Int = 11
+pub const OP_MUL: Int = 12
+pub const OP_DIV: Int = 13
+pub const OP_MOD: Int = 14
+pub const OP_NEG: Int = 15
+pub const OP_NOT: Int = 16
+pub const AGG_COUNT: Int = 1
+pub const AGG_SUM: Int = 2
+pub const AGG_MIN: Int = 3
+pub const AGG_MAX: Int = 4
+pub const AGG_AVG: Int = 5
+pub const STMT_EMPTY: Int = 0
+pub const STMT_CREATE_TABLE: Int = 1
+pub const STMT_DROP_TABLE: Int = 2
+pub const STMT_INSERT: Int = 3
+pub const STMT_SELECT: Int = 4
+pub const STMT_UPDATE: Int = 5
+pub const STMT_DELETE: Int = 6
+pub const STMT_BEGIN: Int = 7
+pub const STMT_COMMIT: Int = 8
+pub const STMT_ROLLBACK: Int = 9
+pub const STMT_SHOW_TABLES: Int = 10
+pub const STMT_SET: Int = 11
+
+pub struct ExprNode {
+    kind: Int,
+    op: Int,
+    left: Int,
+    right: Int,
+    i: Int,
+    f: Float64,
+    s: Bytes,
+    b: Bool
+}
+
+pub linear struct ParsedStmt {
+    kind: Int,
+    is_explain: Bool,
+    if_flag: Bool,
+    table_name: Bytes,
+    has_from: Bool,
+    select_star: Bool,
+    cols: List(ColDef),
+    names: List(Bytes),
+    exprs: List(ExprNode),
+    proj_roots: List(Int),
+    insert_roots: List(Int),
+    insert_width: Int,
+    update_roots: List(Int),
+    where_root: Int,
+    has_order: Bool,
+    order_col: Bytes,
+    order_desc: Bool,
+    has_limit: Bool,
+    limit_n: Int,
+    has_offset: Bool,
+    offset_n: Int
+}
+
+fn new_parsed_stmt_tail(
+    cols: take List(ColDef),
+    names: take List(Bytes),
+    exprs: take List(ExprNode)
+) -> Result(ParsedStmt, DbError) {
+    match list_new(Int, 8) {
+        ok(pr) => {
+            match list_new(Int, 8) {
+                ok(ir) => {
+                    match list_new(Int, 8) {
+                        ok(ur) => {
+                            return ok(ParsedStmt { kind: STMT_EMPTY, is_explain: false, if_flag: false, table_name: "", has_from: false, select_star: false, cols: cols, names: names, exprs: exprs, proj_roots: pr, insert_roots: ir, insert_width: 0, update_roots: ur, where_root: -1, has_order: false, order_col: "", order_desc: false, has_limit: false, limit_n: 0, has_offset: false, offset_n: 0 })
+                        }
+                        err(_) => {
+                            list_free(take cols)
+                            list_free(take names)
+                            list_free(take exprs)
+                            list_free(take pr)
+                            list_free(take ir)
+                            return err(DbError.Oom)
+                        }
+                    }
+                }
+                err(_) => {
+                    list_free(take cols)
+                    list_free(take names)
+                    list_free(take exprs)
+                    list_free(take pr)
+                    return err(DbError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            list_free(take cols)
+            list_free(take names)
+            list_free(take exprs)
+            return err(DbError.Oom)
+        }
+    }
+}
+
+fn new_parsed_stmt() -> Result(ParsedStmt, DbError) {
+    let cols = try list_new(ColDef, 8) else DbError.Oom
+    match list_new(Bytes, 8) {
+        ok(names) => {
+            match list_new(ExprNode, 16) {
+                ok(exprs) => {
+                    return new_parsed_stmt_tail(take cols, take names, take exprs)
+                }
+                err(_) => {
+                    list_free(take cols)
+                    list_free(take names)
+                    return err(DbError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            list_free(take cols)
+            return err(DbError.Oom)
+        }
+    }
+}
+
+pub struct StmtMeta {
+    kind: Int,
+    is_explain: Bool,
+    if_flag: Bool,
+    table_name: Bytes,
+    has_from: Bool,
+    select_star: Bool,
+    insert_width: Int,
+    where_root: Int,
+    has_order: Bool,
+    order_col: Bytes,
+    order_desc: Bool,
+    has_limit: Bool,
+    limit_n: Int,
+    has_offset: Bool,
+    offset_n: Int
+}
+
+pub fn stmt_meta(st: read ParsedStmt) -> Result(StmtMeta, DbError) {
+    let tn = try bytes_clone(read st.table_name) else DbError.Oom
+    let oc = try bytes_clone(read st.order_col) else DbError.Oom
+    return ok(StmtMeta { kind: st.kind, is_explain: st.is_explain, if_flag: st.if_flag, table_name: tn, has_from: st.has_from, select_star: st.select_star, insert_width: st.insert_width, where_root: st.where_root, has_order: st.has_order, order_col: oc, order_desc: st.order_desc, has_limit: st.has_limit, limit_n: st.limit_n, has_offset: st.has_offset, offset_n: st.offset_n })
+}
+
+pub fn stmt_cols_copy(st: read ParsedStmt, out: inout List(ColDef)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    let n = list_len(read st.cols)
+    var i = 0
+    while i < n {
+        let c = try list_get(read st.cols, i) else DbError.Oom
+        _ = try list_push(inout out, c) else DbError.Oom
+        i = i +% 1
+    }
+    return ok(())
+}
+
+pub fn stmt_names_copy(st: read ParsedStmt, out: inout List(Bytes)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    let n = list_len(read st.names)
+    var i = 0
+    while i < n {
+        let s = try list_get(read st.names, i) else DbError.Oom
+        _ = try list_push(inout out, s) else DbError.Oom
+        i = i +% 1
+    }
+    return ok(())
+}
+
+pub fn stmt_exprs_copy(st: read ParsedStmt, out: inout List(ExprNode)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    let n = list_len(read st.exprs)
+    var i = 0
+    while i < n {
+        let e = try list_get(read st.exprs, i) else DbError.Oom
+        _ = try list_push(inout out, e) else DbError.Oom
+        i = i +% 1
+    }
+    return ok(())
+}
+
+pub fn stmt_ints_copy(st: read ParsedStmt, which: Int, out: inout List(Int)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    if which == 0 {
+        let n = list_len(read st.proj_roots)
+        var i = 0
+        while i < n {
+            let v = try list_get(read st.proj_roots, i) else DbError.Oom
+            _ = try list_push(inout out, v) else DbError.Oom
+            i = i +% 1
+        }
+    } else if which == 1 {
+        let n = list_len(read st.insert_roots)
+        var i = 0
+        while i < n {
+            let v = try list_get(read st.insert_roots, i) else DbError.Oom
+            _ = try list_push(inout out, v) else DbError.Oom
+            i = i +% 1
+        }
+    } else {
+        let n = list_len(read st.update_roots)
+        var i = 0
+        while i < n {
+            let v = try list_get(read st.update_roots, i) else DbError.Oom
+            _ = try list_push(inout out, v) else DbError.Oom
+            i = i +% 1
+        }
+    }
+    return ok(())
+}
+
+pub fn free_parsed_stmt(st: take ParsedStmt) -> Unit {
+    let ParsedStmt { kind: _, is_explain: _, if_flag: _, table_name: _, has_from: _, select_star: _, cols: c, names: n, exprs: e, proj_roots: p, insert_roots: ir, insert_width: _, update_roots: ur, where_root: _, has_order: _, order_col: _, order_desc: _, has_limit: _, limit_n: _, has_offset: _, offset_n: _ } = st
+    list_free(take c)
+    list_free(take n)
+    list_free(take e)
+    list_free(take p)
+    list_free(take ir)
+    list_free(take ur)
+}
+
+fn peek(toks: read List(SqlToken), pos: Int) -> Result(SqlToken, DbError) {
+    let n = list_len(read toks)
+    if pos < 0 or pos >= n {
+        return ok(SqlToken { kind: TOK_EOF, text: "", i: 0, f: 0.0 })
+    }
+    return map_err(list_get(read toks, pos), |_| => DbError.Oom)
+}
+
+fn is_kw_at(toks: read List(SqlToken), pos: Int, kw: Slice(static)) -> Result(Bool, DbError) {
+    let t = try peek(read toks, pos)
+    return ok(SqlLex.tok_is_kw(read t, kw))
+}
+
+fn is_kind_at(toks: read List(SqlToken), pos: Int, k: Int) -> Result(Bool, DbError) {
+    let t = try peek(read toks, pos)
+    return ok(t.kind == k)
+}
+
+fn expect_kw(toks: read List(SqlToken), pos: inout Int, kw: Slice(static)) -> Result(Unit, DbError) {
+    if not (try is_kw_at(read toks, pos, kw)) {
+        return err(DbError.Syntax)
+    }
+    pos = pos +% 1
+    return ok(())
+}
+
+fn expect_kind(toks: read List(SqlToken), pos: inout Int, k: Int) -> Result(Unit, DbError) {
+    if not (try is_kind_at(read toks, pos, k)) {
+        return err(DbError.Syntax)
+    }
+    pos = pos +% 1
+    return ok(())
+}
+
+fn expect_ident(toks: read List(SqlToken), pos: inout Int) -> Result(Bytes, DbError) {
+    let t = try peek(read toks, pos)
+    if t.kind != TOK_IDENT {
+        return err(DbError.Syntax)
+    }
+    pos = pos +% 1
+    return ok(t.text)
+}
+
+fn push_expr(st: inout ParsedStmt, node: take ExprNode) -> Result(Int, DbError) {
+    let id = list_len(read st.exprs)
+    _ = try list_push(inout st.exprs, node) else DbError.Oom
+    return ok(id)
+}
+
+fn agg_kind_of(name: read Bytes) -> Int {
+    match bytes_slice(read name, 0, bytes_len(read name)) {
+        ok(sl) => {
+            if Str.eq_ci(sl, str_slice("COUNT")) {
+                return AGG_COUNT
+            }
+            if Str.eq_ci(sl, str_slice("SUM")) {
+                return AGG_SUM
+            }
+            if Str.eq_ci(sl, str_slice("MIN")) {
+                return AGG_MIN
+            }
+            if Str.eq_ci(sl, str_slice("MAX")) {
+                return AGG_MAX
+            }
+            if Str.eq_ci(sl, str_slice("AVG")) {
+                return AGG_AVG
+            }
+            return 0
+        }
+        err(_) => {
+            return 0
+        }
+    }
+}
+
+fn parse_primary(
+    toks: read List(SqlToken),
+    pos: inout Int,
+    st: inout ParsedStmt,
+    depth: Int
+) -> Result(Int, DbError) {
+    if depth >= 64 {
+        return err(DbError.Syntax)
+    }
+    let t = try peek(read toks, pos)
+    if t.kind == TOK_INT {
+        pos = pos +% 1
+        return push_expr(inout st, ExprNode { kind: EX_INT, op: 0, left: -1, right: -1, i: t.i, f: 0.0, s: "", b: false })
+    }
+    if t.kind == TOK_FLOAT {
+        pos = pos +% 1
+        return push_expr(inout st, ExprNode { kind: EX_FLOAT, op: 0, left: -1, right: -1, i: 0, f: t.f, s: "", b: false })
+    }
+    if t.kind == TOK_STR {
+        pos = pos +% 1
+        return push_expr(inout st, ExprNode { kind: EX_STR, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: t.text, b: false })
+    }
+    if t.kind == TOK_LPAREN {
+        pos = pos +% 1
+        let inner = try parse_or(read toks, inout pos, inout st, depth +% 1)
+        try expect_kind(read toks, inout pos, TOK_RPAREN)
+        return ok(inner)
+    }
+    if t.kind == TOK_IDENT {
+        if SqlLex.tok_is_kw(read t, str_slice("NULL")) {
+            pos = pos +% 1
+            return push_expr(inout st, ExprNode { kind: EX_NULL, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: "", b: false })
+        }
+        if SqlLex.tok_is_kw(read t, str_slice("TRUE")) {
+            pos = pos +% 1
+            return push_expr(inout st, ExprNode { kind: EX_BOOL, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: "", b: true })
+        }
+        if SqlLex.tok_is_kw(read t, str_slice("FALSE")) {
+            pos = pos +% 1
+            return push_expr(inout st, ExprNode { kind: EX_BOOL, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: "", b: false })
+        }
+        pos = pos +% 1
+        if try is_kind_at(read toks, pos, TOK_LPAREN) {
+            pos = pos +% 1
+            let ak = agg_kind_of(read t.text)
+            if ak > 0 {
+                var arg_id = -1
+                if try is_kind_at(read toks, pos, TOK_STAR) {
+                    if ak != AGG_COUNT {
+                        return err(DbError.Syntax)
+                    }
+                    pos = pos +% 1
+                } else {
+                    arg_id = try parse_or(read toks, inout pos, inout st, depth +% 1)
+                }
+                try expect_kind(read toks, inout pos, TOK_RPAREN)
+                return push_expr(inout st, ExprNode { kind: EX_AGG, op: ak, left: arg_id, right: -1, i: 0, f: 0.0, s: t.text, b: false })
+            }
+            var arg_id = -1
+            if not (try is_kind_at(read toks, pos, TOK_RPAREN)) {
+                arg_id = try parse_or(read toks, inout pos, inout st, depth +% 1)
+            }
+            try expect_kind(read toks, inout pos, TOK_RPAREN)
+            return push_expr(inout st, ExprNode { kind: EX_FN, op: 0, left: arg_id, right: -1, i: 0, f: 0.0, s: t.text, b: false })
+        }
+        if try is_kind_at(read toks, pos, TOK_DOT) {
+            pos = pos +% 1
+            let col = try expect_ident(read toks, inout pos)
+            return push_expr(inout st, ExprNode { kind: EX_COL, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: col, b: false })
+        }
+        return push_expr(inout st, ExprNode { kind: EX_COL, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: t.text, b: false })
+    }
+    return err(DbError.Syntax)
+}
+
+fn parse_unary(
+    toks: read List(SqlToken),
+    pos: inout Int,
+    st: inout ParsedStmt,
+    depth: Int
+) -> Result(Int, DbError) {
+    if depth >= 64 {
+        return err(DbError.Syntax)
+    }
+    if try is_kind_at(read toks, pos, TOK_MINUS) {
+        pos = pos +% 1
+        let sub = try parse_unary(read toks, inout pos, inout st, depth +% 1)
+        return push_expr(inout st, ExprNode { kind: EX_UNARY, op: OP_NEG, left: sub, right: -1, i: 0, f: 0.0, s: "", b: false })
+    }
+    if try is_kind_at(read toks, pos, TOK_PLUS) {
+        pos = pos +% 1
+        return parse_unary(read toks, inout pos, inout st, depth +% 1)
+    }
+    if try is_kw_at(read toks, pos, str_slice("NOT")) {
+        pos = pos +% 1
+        let sub = try parse_unary(read toks, inout pos, inout st, depth +% 1)
+        return push_expr(inout st, ExprNode { kind: EX_UNARY, op: OP_NOT, left: sub, right: -1, i: 0, f: 0.0, s: "", b: false })
+    }
+    return parse_primary(read toks, inout pos, inout st, depth +% 1)
+}
+
+fn parse_mul(
+    toks: read List(SqlToken),
+    pos: inout Int,
+    st: inout ParsedStmt,
+    depth: Int
+) -> Result(Int, DbError) {
+    var lhs = try parse_unary(read toks, inout pos, inout st, depth)
+    while true {
+        let t = try peek(read toks, pos)
+        var op = 0
+        if t.kind == TOK_STAR {
+            op = OP_MUL
+        } else if t.kind == TOK_SLASH {
+            op = OP_DIV
+        } else if t.kind == TOK_PERCENT {
+            op = OP_MOD
+        } else {
+            break
+        }
+        pos = pos +% 1
+        let rhs = try parse_unary(read toks, inout pos, inout st, depth)
+        lhs = try push_expr(inout st, ExprNode { kind: EX_BINARY, op: op, left: lhs, right: rhs, i: 0, f: 0.0, s: "", b: false })
+    }
+    return ok(lhs)
+}
+
+fn parse_add(
+    toks: read List(SqlToken),
+    pos: inout Int,
+    st: inout ParsedStmt,
+    depth: Int
+) -> Result(Int, DbError) {
+    var lhs = try parse_mul(read toks, inout pos, inout st, depth)
+    while true {
+        let t = try peek(read toks, pos)
+        var op = 0
+        if t.kind == TOK_PLUS {
+            op = OP_ADD
+        } else if t.kind == TOK_MINUS {
+            op = OP_SUB
+        } else {
+            break
+        }
+        pos = pos +% 1
+        let rhs = try parse_mul(read toks, inout pos, inout st, depth)
+        lhs = try push_expr(inout st, ExprNode { kind: EX_BINARY, op: op, left: lhs, right: rhs, i: 0, f: 0.0, s: "", b: false })
+    }
+    return ok(lhs)
+}
+
+fn parse_cmp(
+    toks: read List(SqlToken),
+    pos: inout Int,
+    st: inout ParsedStmt,
+    depth: Int
+) -> Result(Int, DbError) {
+    var lhs = try parse_add(read toks, inout pos, inout st, depth)
+    if try is_kw_at(read toks, pos, str_slice("IS")) {
+        pos = pos +% 1
+        if try is_kw_at(read toks, pos, str_slice("NOT")) {
+            pos = pos +% 1
+            try expect_kw(read toks, inout pos, str_slice("NULL"))
+            return push_expr(inout st, ExprNode { kind: EX_IS_NOT_NULL, op: 0, left: lhs, right: -1, i: 0, f: 0.0, s: "", b: false })
+        }
+        try expect_kw(read toks, inout pos, str_slice("NULL"))
+        return push_expr(inout st, ExprNode { kind: EX_IS_NULL, op: 0, left: lhs, right: -1, i: 0, f: 0.0, s: "", b: false })
+    }
+    let t = try peek(read toks, pos)
+    var op = 0
+    if t.kind == TOK_EQ {
+        op = OP_EQ
+    } else if t.kind == TOK_NEQ {
+        op = OP_NEQ
+    } else if t.kind == TOK_LT {
+        op = OP_LT
+    } else if t.kind == TOK_LE {
+        op = OP_LE
+    } else if t.kind == TOK_GT {
+        op = OP_GT
+    } else if t.kind == TOK_GE {
+        op = OP_GE
+    } else if SqlLex.tok_is_kw(read t, str_slice("LIKE")) {
+        op = OP_LIKE
+    }
+    if op > 0 {
+        pos = pos +% 1
+        let rhs = try parse_add(read toks, inout pos, inout st, depth)
+        lhs = try push_expr(inout st, ExprNode { kind: EX_BINARY, op: op, left: lhs, right: rhs, i: 0, f: 0.0, s: "", b: false })
+    }
+    return ok(lhs)
+}
+
+fn parse_and(
+    toks: read List(SqlToken),
+    pos: inout Int,
+    st: inout ParsedStmt,
+    depth: Int
+) -> Result(Int, DbError) {
+    var lhs = try parse_cmp(read toks, inout pos, inout st, depth)
+    while try is_kw_at(read toks, pos, str_slice("AND")) {
+        pos = pos +% 1
+        let rhs = try parse_cmp(read toks, inout pos, inout st, depth)
+        lhs = try push_expr(inout st, ExprNode { kind: EX_BINARY, op: OP_AND, left: lhs, right: rhs, i: 0, f: 0.0, s: "", b: false })
+    }
+    return ok(lhs)
+}
+
+fn parse_or(
+    toks: read List(SqlToken),
+    pos: inout Int,
+    st: inout ParsedStmt,
+    depth: Int
+) -> Result(Int, DbError) {
+    var lhs = try parse_and(read toks, inout pos, inout st, depth)
+    while try is_kw_at(read toks, pos, str_slice("OR")) {
+        pos = pos +% 1
+        let rhs = try parse_and(read toks, inout pos, inout st, depth)
+        lhs = try push_expr(inout st, ExprNode { kind: EX_BINARY, op: OP_OR, left: lhs, right: rhs, i: 0, f: 0.0, s: "", b: false })
+    }
+    return ok(lhs)
+}
+
+fn parse_col_type(toks: read List(SqlToken), pos: inout Int) -> Result(Int, DbError) {
+    let tn = try expect_ident(read toks, inout pos)
+    let sl = try bytes_slice(read tn, 0, bytes_len(read tn)) else DbError.Syntax
+    var ct = 0
+    if Str.eq_ci(sl, str_slice("INT")) or Str.eq_ci(sl, str_slice("INTEGER")) or Str.eq_ci(sl, str_slice("BIGINT")) or Str.eq_ci(sl, str_slice("INT8")) or Str.eq_ci(sl, str_slice("INT4")) {
+        ct = COL_INT
+    } else if Str.eq_ci(sl, str_slice("FLOAT")) or Str.eq_ci(sl, str_slice("DOUBLE")) or Str.eq_ci(sl, str_slice("REAL")) or Str.eq_ci(sl, str_slice("NUMERIC")) or Str.eq_ci(sl, str_slice("FLOAT8")) {
+        ct = COL_FLOAT
+    } else if Str.eq_ci(sl, str_slice("TEXT")) or Str.eq_ci(sl, str_slice("VARCHAR")) or Str.eq_ci(sl, str_slice("CHAR")) or Str.eq_ci(sl, str_slice("STRING")) {
+        ct = COL_TEXT
+    } else if Str.eq_ci(sl, str_slice("BOOL")) or Str.eq_ci(sl, str_slice("BOOLEAN")) {
+        ct = COL_BOOL
+    } else {
+        return err(DbError.Syntax)
+    }
+    if try is_kind_at(read toks, pos, TOK_LPAREN) {
+        pos = pos +% 1
+        while not (try is_kind_at(read toks, pos, TOK_RPAREN)) and not (try is_kind_at(read toks, pos, TOK_EOF)) {
+            pos = pos +% 1
+        }
+        try expect_kind(read toks, inout pos, TOK_RPAREN)
+    }
+    return ok(ct)
+}
+
+fn parse_create_table(toks: read List(SqlToken), pos: inout Int, st: inout ParsedStmt) -> Result(Unit, DbError) {
+    try expect_kw(read toks, inout pos, str_slice("TABLE"))
+    if try is_kw_at(read toks, pos, str_slice("IF")) {
+        pos = pos +% 1
+        try expect_kw(read toks, inout pos, str_slice("NOT"))
+        try expect_kw(read toks, inout pos, str_slice("EXISTS"))
+        st.if_flag = true
+    }
+    st.table_name = try expect_ident(read toks, inout pos)
+    try expect_kind(read toks, inout pos, TOK_LPAREN)
+    while true {
+        let cname = try expect_ident(read toks, inout pos)
+        let ctype = try parse_col_type(read toks, inout pos)
+        var is_pk = false
+        var not_null = false
+        while true {
+            if try is_kw_at(read toks, pos, str_slice("PRIMARY")) {
+                pos = pos +% 1
+                try expect_kw(read toks, inout pos, str_slice("KEY"))
+                is_pk = true
+                not_null = true
+            } else if try is_kw_at(read toks, pos, str_slice("NOT")) {
+                pos = pos +% 1
+                try expect_kw(read toks, inout pos, str_slice("NULL"))
+                not_null = true
+            } else if try is_kw_at(read toks, pos, str_slice("NULL")) {
+                pos = pos +% 1
+            } else {
+                break
+            }
+        }
+        _ = try list_push(inout st.cols, ColDef { name: cname, col_type: ctype, is_pk: is_pk, not_null: not_null }) else DbError.Oom
+        if try is_kind_at(read toks, pos, TOK_COMMA) {
+            pos = pos +% 1
+        } else {
+            break
+        }
+    }
+    try expect_kind(read toks, inout pos, TOK_RPAREN)
+    if list_len(read st.cols) == 0 {
+        return err(DbError.Syntax)
+    }
+    st.kind = STMT_CREATE_TABLE
+    return ok(())
+}
+
+fn parse_insert(toks: read List(SqlToken), pos: inout Int, st: inout ParsedStmt) -> Result(Unit, DbError) {
+    try expect_kw(read toks, inout pos, str_slice("INTO"))
+    st.table_name = try expect_ident(read toks, inout pos)
+    if try is_kind_at(read toks, pos, TOK_LPAREN) {
+        pos = pos +% 1
+        while true {
+            let cn = try expect_ident(read toks, inout pos)
+            _ = try list_push(inout st.names, cn) else DbError.Oom
+            if try is_kind_at(read toks, pos, TOK_COMMA) {
+                pos = pos +% 1
+            } else {
+                break
+            }
+        }
+        try expect_kind(read toks, inout pos, TOK_RPAREN)
+    }
+    try expect_kw(read toks, inout pos, str_slice("VALUES"))
+    var width = 0
+    while true {
+        try expect_kind(read toks, inout pos, TOK_LPAREN)
+        var cnt = 0
+        while true {
+            let eid = try parse_or(read toks, inout pos, inout st, 0)
+            _ = try list_push(inout st.insert_roots, eid) else DbError.Oom
+            cnt = cnt +% 1
+            if try is_kind_at(read toks, pos, TOK_COMMA) {
+                pos = pos +% 1
+            } else {
+                break
+            }
+        }
+        try expect_kind(read toks, inout pos, TOK_RPAREN)
+        if width == 0 {
+            width = cnt
+        } else if cnt != width {
+            return err(DbError.Syntax)
+        }
+        if try is_kind_at(read toks, pos, TOK_COMMA) {
+            pos = pos +% 1
+        } else {
+            break
+        }
+    }
+    st.insert_width = width
+    st.kind = STMT_INSERT
+    return ok(())
+}
+
+fn default_proj_label(st: read ParsedStmt, eid: Int, idx: Int) -> Result(Bytes, DbError) {
+    let nd = try list_get(read st.exprs, eid) else DbError.Oom
+    if nd.kind == EX_COL or nd.kind == EX_AGG or nd.kind == EX_FN {
+        return map_err(bytes_clone(read nd.s), |_| => DbError.Oom)
+    }
+    with var b = try buf_new(16) else DbError.Oom {
+        try buf_append_bytes(inout b, "col") else DbError.Oom
+        try buf_append_int(inout b, idx +% 1) else DbError.Oom
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+fn parse_select(toks: read List(SqlToken), pos: inout Int, st: inout ParsedStmt) -> Result(Unit, DbError) {
+    if try is_kind_at(read toks, pos, TOK_STAR) {
+        pos = pos +% 1
+        st.select_star = true
+    } else {
+        var idx = 0
+        while true {
+            let eid = try parse_or(read toks, inout pos, inout st, 0)
+            _ = try list_push(inout st.proj_roots, eid) else DbError.Oom
+            var alias = ""
+            if try is_kw_at(read toks, pos, str_slice("AS")) {
+                pos = pos +% 1
+                alias = try expect_ident(read toks, inout pos)
+            } else {
+                alias = try default_proj_label(read st, eid, idx)
+            }
+            _ = try list_push(inout st.names, alias) else DbError.Oom
+            idx = idx +% 1
+            if try is_kind_at(read toks, pos, TOK_COMMA) {
+                pos = pos +% 1
+            } else {
+                break
+            }
+        }
+    }
+    if try is_kw_at(read toks, pos, str_slice("FROM")) {
+        pos = pos +% 1
+        st.has_from = true
+        st.table_name = try expect_ident(read toks, inout pos)
+    }
+    if try is_kw_at(read toks, pos, str_slice("WHERE")) {
+        pos = pos +% 1
+        st.where_root = try parse_or(read toks, inout pos, inout st, 0)
+    }
+    if try is_kw_at(read toks, pos, str_slice("ORDER")) {
+        pos = pos +% 1
+        try expect_kw(read toks, inout pos, str_slice("BY"))
+        st.has_order = true
+        st.order_col = try expect_ident(read toks, inout pos)
+        if try is_kw_at(read toks, pos, str_slice("DESC")) {
+            pos = pos +% 1
+            st.order_desc = true
+        } else if try is_kw_at(read toks, pos, str_slice("ASC")) {
+            pos = pos +% 1
+        }
+    }
+    if try is_kw_at(read toks, pos, str_slice("LIMIT")) {
+        pos = pos +% 1
+        let lt = try peek(read toks, pos)
+        if lt.kind != TOK_INT or lt.i < 0 {
+            return err(DbError.Syntax)
+        }
+        pos = pos +% 1
+        st.has_limit = true
+        st.limit_n = lt.i
+    }
+    if try is_kw_at(read toks, pos, str_slice("OFFSET")) {
+        pos = pos +% 1
+        let ot = try peek(read toks, pos)
+        if ot.kind != TOK_INT or ot.i < 0 {
+            return err(DbError.Syntax)
+        }
+        pos = pos +% 1
+        st.has_offset = true
+        st.offset_n = ot.i
+    }
+    st.kind = STMT_SELECT
+    return ok(())
+}
+
+fn parse_update(toks: read List(SqlToken), pos: inout Int, st: inout ParsedStmt) -> Result(Unit, DbError) {
+    st.table_name = try expect_ident(read toks, inout pos)
+    try expect_kw(read toks, inout pos, str_slice("SET"))
+    while true {
+        let cn = try expect_ident(read toks, inout pos)
+        try expect_kind(read toks, inout pos, TOK_EQ)
+        let eid = try parse_or(read toks, inout pos, inout st, 0)
+        _ = try list_push(inout st.names, cn) else DbError.Oom
+        _ = try list_push(inout st.update_roots, eid) else DbError.Oom
+        if try is_kind_at(read toks, pos, TOK_COMMA) {
+            pos = pos +% 1
+        } else {
+            break
+        }
+    }
+    if try is_kw_at(read toks, pos, str_slice("WHERE")) {
+        pos = pos +% 1
+        st.where_root = try parse_or(read toks, inout pos, inout st, 0)
+    }
+    st.kind = STMT_UPDATE
+    return ok(())
+}
+
+fn parse_delete(toks: read List(SqlToken), pos: inout Int, st: inout ParsedStmt) -> Result(Unit, DbError) {
+    try expect_kw(read toks, inout pos, str_slice("FROM"))
+    st.table_name = try expect_ident(read toks, inout pos)
+    if try is_kw_at(read toks, pos, str_slice("WHERE")) {
+        pos = pos +% 1
+        st.where_root = try parse_or(read toks, inout pos, inout st, 0)
+    }
+    st.kind = STMT_DELETE
+    return ok(())
+}
+
+fn parse_stmt_body(toks: read List(SqlToken), pos: inout Int, st: inout ParsedStmt) -> Result(Unit, DbError) {
+    if try is_kw_at(read toks, pos, str_slice("CREATE")) {
+        pos = pos +% 1
+        return parse_create_table(read toks, inout pos, inout st)
+    }
+    if try is_kw_at(read toks, pos, str_slice("DROP")) {
+        pos = pos +% 1
+        try expect_kw(read toks, inout pos, str_slice("TABLE"))
+        if try is_kw_at(read toks, pos, str_slice("IF")) {
+            pos = pos +% 1
+            try expect_kw(read toks, inout pos, str_slice("EXISTS"))
+            st.if_flag = true
+        }
+        st.table_name = try expect_ident(read toks, inout pos)
+        st.kind = STMT_DROP_TABLE
+        return ok(())
+    }
+    if try is_kw_at(read toks, pos, str_slice("INSERT")) {
+        pos = pos +% 1
+        return parse_insert(read toks, inout pos, inout st)
+    }
+    if try is_kw_at(read toks, pos, str_slice("SELECT")) {
+        pos = pos +% 1
+        return parse_select(read toks, inout pos, inout st)
+    }
+    if try is_kw_at(read toks, pos, str_slice("UPDATE")) {
+        pos = pos +% 1
+        return parse_update(read toks, inout pos, inout st)
+    }
+    if try is_kw_at(read toks, pos, str_slice("DELETE")) {
+        pos = pos +% 1
+        return parse_delete(read toks, inout pos, inout st)
+    }
+    if try is_kw_at(read toks, pos, str_slice("BEGIN")) {
+        pos = pos +% 1
+        if try is_kw_at(read toks, pos, str_slice("TRANSACTION")) or try is_kw_at(read toks, pos, str_slice("WORK")) {
+            pos = pos +% 1
+        }
+        st.kind = STMT_BEGIN
+        return ok(())
+    }
+    if try is_kw_at(read toks, pos, str_slice("COMMIT")) or try is_kw_at(read toks, pos, str_slice("END")) {
+        pos = pos +% 1
+        if try is_kw_at(read toks, pos, str_slice("TRANSACTION")) or try is_kw_at(read toks, pos, str_slice("WORK")) {
+            pos = pos +% 1
+        }
+        st.kind = STMT_COMMIT
+        return ok(())
+    }
+    if try is_kw_at(read toks, pos, str_slice("ROLLBACK")) {
+        pos = pos +% 1
+        if try is_kw_at(read toks, pos, str_slice("TRANSACTION")) or try is_kw_at(read toks, pos, str_slice("WORK")) {
+            pos = pos +% 1
+        }
+        st.kind = STMT_ROLLBACK
+        return ok(())
+    }
+    if try is_kw_at(read toks, pos, str_slice("SHOW")) {
+        pos = pos +% 1
+        try expect_kw(read toks, inout pos, str_slice("TABLES"))
+        st.kind = STMT_SHOW_TABLES
+        return ok(())
+    }
+    if try is_kw_at(read toks, pos, str_slice("SET")) {
+        pos = pos +% 1
+        while not (try is_kind_at(read toks, pos, TOK_SEMI)) and not (try is_kind_at(read toks, pos, TOK_EOF)) {
+            pos = pos +% 1
+        }
+        st.kind = STMT_SET
+        return ok(())
+    }
+    return err(DbError.Syntax)
+}
+
+fn parse_stmt_full(toks: read List(SqlToken), pos: inout Int, st: inout ParsedStmt) -> Result(Unit, DbError) {
+    if try is_kind_at(read toks, pos, TOK_EOF) {
+        return ok(())
+    }
+    if try is_kw_at(read toks, pos, str_slice("EXPLAIN")) {
+        pos = pos +% 1
+        st.is_explain = true
+    }
+    try parse_stmt_body(read toks, inout pos, inout st)
+    if try is_kind_at(read toks, pos, TOK_SEMI) {
+        pos = pos +% 1
+        return ok(())
+    }
+    if try is_kind_at(read toks, pos, TOK_EOF) {
+        return ok(())
+    }
+    return err(DbError.Syntax)
+}
+
+pub fn parse_next(toks: read List(SqlToken), pos: inout Int) -> Result(ParsedStmt, DbError) {
+    while try is_kind_at(read toks, pos, TOK_SEMI) {
+        pos = pos +% 1
+    }
+    var st = try new_parsed_stmt()
+    match parse_stmt_full(read toks, inout pos, inout st) {
+        ok(_) => {
+            return ok(st)
+        }
+        err(e) => {
+            free_parsed_stmt(take st)
+            return err(e)
+        }
+    }
+}
+
+test "sql parser handles CREATE TABLE, INSERT, SELECT with expressions, ORDER BY, LIMIT, and EXPLAIN" {
+    with var toks = try list_new(SqlToken, 32) else 1 {
+        try SqlLex.tokenize(str_slice("EXPLAIN SELECT id, name FROM users WHERE id = 10 AND score >= 2.5 ORDER BY id DESC LIMIT 5 OFFSET 1;"), inout toks) else 2
+        var pos = 0
+        with st = try parse_next(read toks, inout pos) else 3 {
+            expect(st.is_explain)
+            expect_eq(st.kind, STMT_SELECT)
+            expect(bytes_eq(read st.table_name, "users"))
+            expect(st.has_order)
+            expect(st.order_desc)
+            expect(st.has_limit)
+            expect_eq(st.limit_n, 5)
+            expect_eq(st.offset_n, 1)
+            expect(st.where_root >= 0)
+        } close free_parsed_stmt(take st)
+    } close list_free(take toks)
+}
