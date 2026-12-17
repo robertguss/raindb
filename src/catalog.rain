@@ -1,0 +1,295 @@
+module Catalog
+
+import std.Str
+import Types
+import Pager
+import BTree
+
+wire(le) struct TableMetaHdr {
+    table_id: u32,
+    root_page: u32,
+    pk_col: i32,
+    next_rowid: i64,
+    name_len: u16,
+    col_count: u16
+}
+
+wire(le) struct ColMetaHdr {
+    col_type: u8,
+    flags: u8,
+    name_len: u16
+}
+
+pub struct TableMeta {
+    table_id: Int,
+    name: Bytes,
+    root_page: Int,
+    pk_col: Int,
+    next_rowid: Int,
+    col_blob: Bytes
+}
+
+fn encode_cols_blob(cols: read List(ColDef)) -> Result(Bytes, DbError) {
+    let n = list_len(read cols)
+    with var b = try buf_new(64) else DbError.Oom {
+        var i = 0
+        while i < n {
+            let c = try list_get(read cols, i) else DbError.Oom
+            var fl = 0
+            if c.is_pk {
+                fl = fl | 1
+            }
+            if c.not_null {
+                fl = fl | 2
+            }
+            let nlen = bytes_len(read c.name)
+            try wire_append(inout b, ColMetaHdr { col_type: c.col_type & 0xFF, flags: fl & 0xFF, name_len: nlen & 0xFFFF }) else DbError.Oom
+            try buf_append_bytes(inout b, read c.name) else DbError.Oom
+            i = i +% 1
+        }
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+pub fn decode_cols(t: read TableMeta, out: inout List(ColDef)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    let total = bytes_len(read t.col_blob)
+    let sl = try bytes_slice(read t.col_blob, 0, total) else DbError.Corrupt
+    let hsz = wire_size(ColMetaHdr)
+    var off = 0
+    while off < total {
+        let hend = off +% hsz
+        if off < 0 or hend < off or hend > slice_len(sl) {
+            return err(DbError.Corrupt)
+        }
+        let ch = try wire_decode(ColMetaHdr, sl[off .. hend]) else DbError.Corrupt
+        off = hend
+        let end = off +% ch.name_len
+        if off < 0 or end < off or end > slice_len(sl) {
+            return err(DbError.Corrupt)
+        }
+        let nm = try bytes_from_slice(sl[off .. end]) else DbError.Oom
+        off = end
+        let is_pk = (ch.flags & 1) != 0
+        let not_null = (ch.flags & 2) != 0
+        _ = try list_push(inout out, ColDef { name: nm, col_type: ch.col_type, is_pk: is_pk, not_null: not_null }) else DbError.Oom
+    }
+    return ok(())
+}
+
+fn encode_table_meta(t: read TableMeta, col_count: Int) -> Result(Bytes, DbError) {
+    with var b = try buf_new(128) else DbError.Oom {
+        let nlen = bytes_len(read t.name)
+        var pkc = t.pk_col
+        if pkc < -1 or pkc > 65535 {
+            pkc = -1
+        }
+        let hdr = TableMetaHdr { table_id: t.table_id & 0xFFFFFFFF, root_page: t.root_page & 0xFFFFFFFF, pk_col: pkc, next_rowid: t.next_rowid, name_len: nlen & 0xFFFF, col_count: col_count & 0xFFFF }
+        try wire_append(inout b, hdr) else DbError.Oom
+        try buf_append_bytes(inout b, read t.name) else DbError.Oom
+        try buf_append_bytes(inout b, read t.col_blob) else DbError.Oom
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+fn decode_table_meta(raw: read Bytes) -> Result(TableMeta, DbError) {
+    let total = bytes_len(read raw)
+    let sl = try bytes_slice(read raw, 0, total) else DbError.Corrupt
+    let hsz = wire_size(TableMetaHdr)
+    if hsz > slice_len(sl) {
+        return err(DbError.Corrupt)
+    }
+    let hdr = try wire_decode(TableMetaHdr, sl[0 .. hsz]) else DbError.Corrupt
+    let nend = hsz +% hdr.name_len
+    let slen = slice_len(sl)
+    if nend < hsz or nend > slen {
+        return err(DbError.Corrupt)
+    }
+    let nm = try bytes_from_slice(sl[hsz .. nend]) else DbError.Oom
+    let cb = try bytes_from_slice(sl[nend .. slen]) else DbError.Oom
+    return ok(TableMeta { table_id: hdr.table_id, name: nm, root_page: hdr.root_page, pk_col: hdr.pk_col, next_rowid: hdr.next_rowid, col_blob: cb })
+}
+
+fn ensure_catalog_root(p: inout Pager) -> Result(Int, DbError) {
+    let cur = Pager.catalog_root(read p)
+    if cur > 0 {
+        return ok(cur)
+    }
+    let root = try BTree.create_empty_tree(inout p)
+    Pager.set_catalog_root(inout p, root)
+    return ok(root)
+}
+
+pub fn list_tables(p: inout Pager, out: inout List(TableMeta)) -> Result(Unit, DbError) with Files {
+    list_clear(inout out)
+    let croot = Pager.catalog_root(read p)
+    if croot == 0 {
+        return ok(())
+    }
+    with var kvs = try list_new(KvEntry, 16) else DbError.Oom {
+        try BTree.scan_all(inout p, croot, inout kvs)
+        let n = list_len(read kvs)
+        var i = 0
+        while i < n {
+            let e = try list_get(read kvs, i) else DbError.Oom
+            let tm = try decode_table_meta(read e.val)
+            _ = try list_push(inout out, tm) else DbError.Oom
+            i = i +% 1
+        }
+    } close list_free(take kvs)
+    return ok(())
+}
+
+fn name_eq_ci[r](a: read Bytes, b: Slice(r)) -> Bool {
+    match bytes_slice(read a, 0, bytes_len(read a)) {
+        ok(asl) => {
+            return Str.eq_ci(asl, b)
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+pub fn find_table[r](p: inout Pager, name: Slice(r)) -> Result(TableMeta, DbError) with Files {
+    with var all = try list_new(TableMeta, 16) else DbError.Oom {
+        try list_tables(inout p, inout all)
+        let n = list_len(read all)
+        var i = 0
+        while i < n {
+            let tm = try list_get(read all, i) else DbError.Oom
+            if name_eq_ci(read tm.name, name) {
+                return ok(tm)
+            }
+            i = i +% 1
+        }
+    } close list_free(take all)
+    return err(DbError.NotFound)
+}
+
+pub fn create_table(
+    p: inout Pager,
+    name: read Bytes,
+    cols: read List(ColDef),
+    if_not_exists: Bool
+) -> Result(TableMeta, DbError) with Files {
+    let nsl = try bytes_slice(read name, 0, bytes_len(read name)) else DbError.Oom
+    match find_table(inout p, nsl) {
+        ok(existing) => {
+            if if_not_exists {
+                return ok(existing)
+            }
+            return err(DbError.DuplicateKey)
+        }
+        err(e) => {
+            if not Eq.eq(read e, read DbError.NotFound) {
+                return err(e)
+            }
+        }
+    }
+    let croot = try ensure_catalog_root(inout p)
+    let troot = try BTree.create_empty_tree(inout p)
+    let tid = Pager.alloc_table_id(inout p)
+    let cn = list_len(read cols)
+    var pk_col = -1
+    var i = 0
+    while i < cn {
+        let c = try list_get(read cols, i) else DbError.Oom
+        if c.is_pk {
+            pk_col = i
+            break
+        }
+        i = i +% 1
+    }
+    let cblob = try encode_cols_blob(read cols)
+    let nm_cp = try bytes_clone(read name) else DbError.Oom
+    let tm = TableMeta { table_id: tid, name: nm_cp, root_page: troot, pk_col: pk_col, next_rowid: 1, col_blob: cblob }
+    let enc = try encode_table_meta(read tm, cn)
+    let new_croot = try BTree.put_key(inout p, croot, tid, read enc, true)
+    Pager.set_catalog_root(inout p, new_croot)
+    return ok(tm)
+}
+
+pub fn update_table_meta(p: inout Pager, tm: read TableMeta) -> Result(Unit, DbError) with Files {
+    let croot = Pager.catalog_root(read p)
+    if croot == 0 {
+        return err(DbError.NotFound)
+    }
+    with var cols = try list_new(ColDef, 8) else DbError.Oom {
+        try decode_cols(read tm, inout cols)
+        let enc = try encode_table_meta(read tm, list_len(read cols))
+        let new_croot = try BTree.put_key(inout p, croot, tm.table_id, read enc, false)
+        Pager.set_catalog_root(inout p, new_croot)
+    } close list_free(take cols)
+    return ok(())
+}
+
+pub fn drop_table[r](p: inout Pager, name: Slice(r), if_exists: Bool) -> Result(Unit, DbError) with Files {
+    match find_table(inout p, name) {
+        ok(tm) => {
+            let croot = Pager.catalog_root(read p)
+            _ = try BTree.delete_key(inout p, croot, tm.table_id)
+            return ok(())
+        }
+        err(e) => {
+            if if_exists and Eq.eq(read e, read DbError.NotFound) {
+                return ok(())
+            }
+            return err(e)
+        }
+    }
+}
+
+pub fn find_col_idx[r](cols: read List(ColDef), name: Slice(r)) -> Int {
+    let n = list_len(read cols)
+    var i = 0
+    while i < n {
+        match list_get(read cols, i) {
+            ok(c) => {
+                if name_eq_ci(read c.name, name) {
+                    return i
+                }
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    return -1
+}
+
+test "catalog supports transactional CREATE TABLE, persistence across reopen, and ROLLBACK" {
+    handle Files with MockFiles {
+        let path = "/test_cat.db"
+        with var p = try Pager.open_pager(read path, Types.vopr_config()) else 1 {
+            Pager.begin_txn(inout p)
+            with var cols = try list_new(ColDef, 4) else 2 {
+                _ = try list_push(inout cols, ColDef { name: "id", col_type: COL_INT, is_pk: true, not_null: true }) else 3
+                _ = try list_push(inout cols, ColDef { name: "name", col_type: COL_TEXT, is_pk: false, not_null: false }) else 4
+                let t1 = try create_table(inout p, "users", read cols, false) else 5
+                expect_eq(t1.pk_col, 0)
+            } close list_free(take cols)
+            try Pager.commit_txn(inout p) else 6
+            Pager.begin_txn(inout p)
+            with var cols2 = try list_new(ColDef, 2) else 7 {
+                _ = try list_push(inout cols2, ColDef { name: "k", col_type: COL_INT, is_pk: true, not_null: true }) else 8
+                _ = try create_table(inout p, "rolled_back", read cols2, false) else 9
+            } close list_free(take cols2)
+            Pager.rollback_txn(inout p)
+        } close Pager.close_pager(take p)
+        with var p2 = try Pager.open_pager(read path, Types.vopr_config()) else 10 {
+            let u = try find_table(inout p2, str_slice("USERS")) else 11
+            expect_eq(u.pk_col, 0)
+            match find_table(inout p2, str_slice("rolled_back")) {
+                ok(_) => {
+                    expect(false)
+                }
+                err(e) => {
+                    expect(Eq.eq(read e, read DbError.NotFound))
+                }
+            }
+        } close Pager.close_pager(take p2)
+    }
+}

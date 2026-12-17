@@ -1,0 +1,697 @@
+module BTree
+
+import Types
+import Pager
+
+const PAGE_LEAF: Int = 1
+const PAGE_INTERNAL: Int = 2
+
+wire(le) struct BTreePageHdr {
+    page_type: u8,
+    flags: u8,
+    cell_count: u16,
+    used_bytes: u16,
+    right_or_next: u32,
+    reserved: u16
+}
+
+wire(le) struct LeafCellHdr {
+    key: i64,
+    val_len: u16,
+    reserved: u16
+}
+
+wire(le) struct InternalCellHdr {
+    sep_key: i64,
+    left_child: u32,
+    reserved: u32
+}
+
+wire(le) struct RowHdr {
+    col_count: u16,
+    reserved: u16
+}
+
+wire(le) struct RowIntWire {
+    v: i64
+}
+
+wire(le) struct RowFloatWire {
+    v: f64
+}
+
+wire(le) struct RowLenWire {
+    len: u32
+}
+
+pub struct KvEntry {
+    key: Int,
+    val: Bytes
+}
+
+value struct InternalEntry {
+    sep_key: Int,
+    left_child: Int
+}
+
+value struct InsertRes {
+    promoted: Bool,
+    sep_key: Int,
+    right_pid: Int
+}
+
+pub fn encode_row(vals: read List(SqlVal)) -> Result(Bytes, DbError) {
+    let n = list_len(read vals)
+    if n < 0 or n > 65535 {
+        return err(DbError.Constraint)
+    }
+    with var b = try buf_new(64) else DbError.Oom {
+        try wire_append(inout b, RowHdr { col_count: n & 0xFFFF, reserved: 0 }) else DbError.Oom
+        var i = 0
+        while i < n {
+            let v = try list_get(read vals, i) else DbError.Oom
+            try buf_push_byte(inout b, v.tag & 0xFF) else DbError.Oom
+            if v.tag == VAL_INT {
+                try wire_append(inout b, RowIntWire { v: v.i }) else DbError.Oom
+            } else if v.tag == VAL_FLOAT {
+                try wire_append(inout b, RowFloatWire { v: v.f }) else DbError.Oom
+            } else if v.tag == VAL_TEXT {
+                let slen = bytes_len(read v.s)
+                if slen < 0 or slen > 65535 {
+                    return err(DbError.Constraint)
+                }
+                try wire_append(inout b, RowLenWire { len: slen & 0xFFFFFFFF }) else DbError.Oom
+                try buf_append_bytes(inout b, read v.s) else DbError.Oom
+            } else if v.tag == VAL_BOOL {
+                if v.b {
+                    try buf_push_byte(inout b, 1) else DbError.Oom
+                } else {
+                    try buf_push_byte(inout b, 0) else DbError.Oom
+                }
+            }
+            i = i +% 1
+        }
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+pub fn decode_row(payload: read Bytes, out: inout List(SqlVal)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    let total = bytes_len(read payload)
+    let sl = try bytes_slice(read payload, 0, total) else DbError.Corrupt
+    let rh_sz = wire_size(RowHdr)
+    if rh_sz > slice_len(sl) {
+        return err(DbError.Corrupt)
+    }
+    let rh = try wire_decode(RowHdr, sl[0 .. rh_sz]) else DbError.Corrupt
+    var off = rh_sz
+    var i = 0
+    while i < rh.col_count {
+        if off < 0 or off >= slice_len(sl) {
+            return err(DbError.Corrupt)
+        }
+        let tag = sl[off]
+        off = off +% 1
+        if tag == VAL_NULL {
+            _ = try list_push(inout out, Types.val_null()) else DbError.Oom
+        } else if tag == VAL_INT {
+            let sz = wire_size(RowIntWire)
+            let end = off +% sz
+            if off < 0 or end < off or end > slice_len(sl) {
+                return err(DbError.Corrupt)
+            }
+            let w = try wire_decode(RowIntWire, sl[off .. end]) else DbError.Corrupt
+            off = end
+            _ = try list_push(inout out, Types.val_int(w.v)) else DbError.Oom
+        } else if tag == VAL_FLOAT {
+            let sz = wire_size(RowFloatWire)
+            let end = off +% sz
+            if off < 0 or end < off or end > slice_len(sl) {
+                return err(DbError.Corrupt)
+            }
+            let w = try wire_decode(RowFloatWire, sl[off .. end]) else DbError.Corrupt
+            off = end
+            _ = try list_push(inout out, Types.val_float(w.v)) else DbError.Oom
+        } else if tag == VAL_TEXT {
+            let lsz = wire_size(RowLenWire)
+            let lend = off +% lsz
+            if off < 0 or lend < off or lend > slice_len(sl) {
+                return err(DbError.Corrupt)
+            }
+            let lw = try wire_decode(RowLenWire, sl[off .. lend]) else DbError.Corrupt
+            off = lend
+            let end = off +% lw.len
+            if off < 0 or end < off or end > slice_len(sl) {
+                return err(DbError.Corrupt)
+            }
+            let txt = try bytes_from_slice(sl[off .. end]) else DbError.Oom
+            off = end
+            _ = try list_push(inout out, Types.val_text(take txt)) else DbError.Oom
+        } else if tag == VAL_BOOL {
+            if off < 0 or off >= slice_len(sl) {
+                return err(DbError.Corrupt)
+            }
+            let bv = sl[off] != 0
+            off = off +% 1
+            _ = try list_push(inout out, Types.val_bool(bv)) else DbError.Oom
+        } else {
+            return err(DbError.Corrupt)
+        }
+        i = i +% 1
+    }
+    return ok(())
+}
+
+fn read_page_hdr(page: read Bytes) -> Result(BTreePageHdr, DbError) {
+    if bytes_len(read page) != PAGE_SIZE {
+        return err(DbError.Corrupt)
+    }
+    let sl = try bytes_slice(read page, 0, PAGE_SIZE) else DbError.Corrupt
+    let hsz = wire_size(BTreePageHdr)
+    if hsz > slice_len(sl) {
+        return err(DbError.Corrupt)
+    }
+    return map_err(wire_decode(BTreePageHdr, sl[0 .. hsz]), |_| => DbError.Corrupt)
+}
+
+fn leaf_used_bytes(cells: read List(KvEntry)) -> Int {
+    let n = list_len(read cells)
+    let hsz = wire_size(BTreePageHdr)
+    let csz = wire_size(LeafCellHdr)
+    var total = hsz
+    var i = 0
+    while i < n {
+        match list_get(read cells, i) {
+            ok(e) => {
+                total = total +% csz +% bytes_len(read e.val)
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    return total
+}
+
+fn leaf_fits(cells: read List(KvEntry), max_cells: Int) -> Bool {
+    let n = list_len(read cells)
+    if max_cells > 0 and n > max_cells {
+        return false
+    }
+    return leaf_used_bytes(read cells) <= PAGE_SIZE
+}
+
+fn internal_fits(cells: read List(InternalEntry), max_cells: Int) -> Bool {
+    let n = list_len(read cells)
+    if max_cells > 0 and n > max_cells {
+        return false
+    }
+    let used = wire_size(BTreePageHdr) +% n *% wire_size(InternalCellHdr)
+    return used <= PAGE_SIZE
+}
+
+fn encode_leaf_page(cells: read List(KvEntry), next_leaf: Int) -> Result(Bytes, DbError) {
+    let n = list_len(read cells)
+    let used = leaf_used_bytes(read cells)
+    if used > PAGE_SIZE {
+        return err(DbError.Constraint)
+    }
+    with var b = try buf_new(PAGE_SIZE) else DbError.Oom {
+        let hdr = BTreePageHdr { page_type: PAGE_LEAF & 0xFF, flags: 0, cell_count: n & 0xFFFF, used_bytes: used & 0xFFFF, right_or_next: next_leaf & 0xFFFFFFFF, reserved: 0 }
+        try wire_append(inout b, hdr) else DbError.Oom
+        var i = 0
+        while i < n {
+            let e = try list_get(read cells, i) else DbError.Oom
+            let vlen = bytes_len(read e.val)
+            try wire_append(inout b, LeafCellHdr { key: e.key, val_len: vlen & 0xFFFF, reserved: 0 }) else DbError.Oom
+            try buf_append_bytes(inout b, read e.val) else DbError.Oom
+            i = i +% 1
+        }
+        var pad = buf_len(read b)
+        while pad < PAGE_SIZE {
+            try buf_push_byte(inout b, 0) else DbError.Oom
+            pad = pad +% 1
+        }
+        let sl = try buf_slice(read b, 0, PAGE_SIZE) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+fn decode_leaf_cells(page: read Bytes, out: inout List(KvEntry)) -> Result(Int, DbError) {
+    list_clear(inout out)
+    let hdr = try read_page_hdr(read page)
+    if hdr.page_type != PAGE_LEAF {
+        return err(DbError.Corrupt)
+    }
+    let sl = try bytes_slice(read page, 0, PAGE_SIZE) else DbError.Corrupt
+    let csz = wire_size(LeafCellHdr)
+    var off = wire_size(BTreePageHdr)
+    var i = 0
+    while i < hdr.cell_count {
+        let hend = off +% csz
+        if off < 0 or hend < off or hend > slice_len(sl) {
+            return err(DbError.Corrupt)
+        }
+        let ch = try wire_decode(LeafCellHdr, sl[off .. hend]) else DbError.Corrupt
+        off = hend
+        let end = off +% ch.val_len
+        if off < 0 or end < off or end > slice_len(sl) {
+            return err(DbError.Corrupt)
+        }
+        let v = try bytes_from_slice(sl[off .. end]) else DbError.Oom
+        off = end
+        _ = try list_push(inout out, KvEntry { key: ch.key, val: v }) else DbError.Oom
+        i = i +% 1
+    }
+    return ok(hdr.right_or_next)
+}
+
+fn encode_internal_page(cells: read List(InternalEntry), right_child: Int) -> Result(Bytes, DbError) {
+    let n = list_len(read cells)
+    let used = wire_size(BTreePageHdr) +% n *% wire_size(InternalCellHdr)
+    if used > PAGE_SIZE {
+        return err(DbError.Constraint)
+    }
+    with var b = try buf_new(PAGE_SIZE) else DbError.Oom {
+        let hdr = BTreePageHdr { page_type: PAGE_INTERNAL & 0xFF, flags: 0, cell_count: n & 0xFFFF, used_bytes: used & 0xFFFF, right_or_next: right_child & 0xFFFFFFFF, reserved: 0 }
+        try wire_append(inout b, hdr) else DbError.Oom
+        var i = 0
+        while i < n {
+            let e = try list_get(read cells, i) else DbError.Oom
+            try wire_append(inout b, InternalCellHdr { sep_key: e.sep_key, left_child: e.left_child & 0xFFFFFFFF, reserved: 0 }) else DbError.Oom
+            i = i +% 1
+        }
+        var pad = buf_len(read b)
+        while pad < PAGE_SIZE {
+            try buf_push_byte(inout b, 0) else DbError.Oom
+            pad = pad +% 1
+        }
+        let sl = try buf_slice(read b, 0, PAGE_SIZE) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+fn decode_internal_cells(page: read Bytes, out: inout List(InternalEntry)) -> Result(Int, DbError) {
+    list_clear(inout out)
+    let hdr = try read_page_hdr(read page)
+    if hdr.page_type != PAGE_INTERNAL {
+        return err(DbError.Corrupt)
+    }
+    let sl = try bytes_slice(read page, 0, PAGE_SIZE) else DbError.Corrupt
+    let csz = wire_size(InternalCellHdr)
+    var off = wire_size(BTreePageHdr)
+    var i = 0
+    while i < hdr.cell_count {
+        let hend = off +% csz
+        if off < 0 or hend < off or hend > slice_len(sl) {
+            return err(DbError.Corrupt)
+        }
+        let ch = try wire_decode(InternalCellHdr, sl[off .. hend]) else DbError.Corrupt
+        off = hend
+        _ = try list_push(inout out, InternalEntry { sep_key: ch.sep_key, left_child: ch.left_child }) else DbError.Oom
+        i = i +% 1
+    }
+    return ok(hdr.right_or_next)
+}
+
+pub fn create_empty_tree(p: inout Pager) -> Result(Int, DbError) {
+    let pid = try Pager.alloc_page(inout p)
+    with var empty = try list_new(KvEntry, 1) else DbError.Oom {
+        let page = try encode_leaf_page(read empty, 0)
+        try Pager.write_page(inout p, pid, read page)
+    } close list_free(take empty)
+    return ok(pid)
+}
+
+fn find_child_for_key(cells: read List(InternalEntry), right_child: Int, key: Int) -> Result(Int, DbError) {
+    let n = list_len(read cells)
+    var i = 0
+    while i < n {
+        let e = try list_get(read cells, i) else DbError.Oom
+        if key < e.sep_key {
+            return ok(e.left_child)
+        }
+        i = i +% 1
+    }
+    return ok(right_child)
+}
+
+fn find_leaf_page(p: inout Pager, root_pid: Int, key: Int) -> Result(Int, DbError) with Files {
+    var cur = root_pid
+    var depth = 0
+    while depth < 32 {
+        let page = try Pager.read_page(inout p, cur)
+        let hdr = try read_page_hdr(read page)
+        if hdr.page_type == PAGE_LEAF {
+            return ok(cur)
+        }
+        if hdr.page_type != PAGE_INTERNAL {
+            return err(DbError.Corrupt)
+        }
+        with var icells = try list_new(InternalEntry, hdr.cell_count +% 1) else DbError.Oom {
+            let rchild = try decode_internal_cells(read page, inout icells)
+            cur = try find_child_for_key(read icells, rchild, key)
+        } close list_free(take icells)
+        depth = depth +% 1
+    }
+    return err(DbError.Corrupt)
+}
+
+fn find_leftmost_leaf(p: inout Pager, root_pid: Int) -> Result(Int, DbError) with Files {
+    var cur = root_pid
+    var depth = 0
+    while depth < 32 {
+        let page = try Pager.read_page(inout p, cur)
+        let hdr = try read_page_hdr(read page)
+        if hdr.page_type == PAGE_LEAF {
+            return ok(cur)
+        }
+        if hdr.page_type != PAGE_INTERNAL {
+            return err(DbError.Corrupt)
+        }
+        with var icells = try list_new(InternalEntry, hdr.cell_count +% 1) else DbError.Oom {
+            let rchild = try decode_internal_cells(read page, inout icells)
+            if list_len(read icells) > 0 {
+                let first = try list_get(read icells, 0) else DbError.Oom
+                cur = first.left_child
+            } else {
+                cur = rchild
+            }
+        } close list_free(take icells)
+        depth = depth +% 1
+    }
+    return err(DbError.Corrupt)
+}
+
+pub fn get_key(p: inout Pager, root_pid: Int, key: Int) -> Result(Bytes, DbError) with Files {
+    let lpid = try find_leaf_page(inout p, root_pid, key)
+    let page = try Pager.read_page(inout p, lpid)
+    with var cells = try list_new(KvEntry, 16) else DbError.Oom {
+        _ = try decode_leaf_cells(read page, inout cells)
+        var lo = 0
+        var hi = list_len(read cells)
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) >> 1)
+            let e = try list_get(read cells, mid) else DbError.Oom
+            if e.key == key {
+                return ok(e.val)
+            }
+            if e.key < key {
+                lo = mid +% 1
+            } else {
+                hi = mid
+            }
+        }
+    } close list_free(take cells)
+    return err(DbError.NotFound)
+}
+
+fn insert_leaf_sorted(
+    cells: read List(KvEntry),
+    key: Int,
+    val: read Bytes,
+    reject_dup: Bool,
+    out: inout List(KvEntry)
+) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    let n = list_len(read cells)
+    var inserted = false
+    var i = 0
+    while i < n {
+        let e = try list_get(read cells, i) else DbError.Oom
+        if not inserted and key == e.key {
+            if reject_dup {
+                return err(DbError.DuplicateKey)
+            }
+            let vc = try bytes_clone(read val) else DbError.Oom
+            _ = try list_push(inout out, KvEntry { key: key, val: vc }) else DbError.Oom
+            inserted = true
+        } else {
+            if not inserted and key < e.key {
+                let vc = try bytes_clone(read val) else DbError.Oom
+                _ = try list_push(inout out, KvEntry { key: key, val: vc }) else DbError.Oom
+                inserted = true
+            }
+            _ = try list_push(inout out, e) else DbError.Oom
+        }
+        i = i +% 1
+    }
+    if not inserted {
+        let vc = try bytes_clone(read val) else DbError.Oom
+        _ = try list_push(inout out, KvEntry { key: key, val: vc }) else DbError.Oom
+    }
+    return ok(())
+}
+
+fn insert_internal_sorted(
+    cells: read List(InternalEntry),
+    sep_key: Int,
+    left_child: Int,
+    right_pid: Int,
+    old_right: Int,
+    out: inout List(InternalEntry)
+) -> Result(Int, DbError) {
+    list_clear(inout out)
+    let n = list_len(read cells)
+    var new_right = old_right
+    var inserted = false
+    var i = 0
+    while i < n {
+        let e = try list_get(read cells, i) else DbError.Oom
+        if not inserted and sep_key < e.sep_key {
+            _ = try list_push(inout out, InternalEntry { sep_key: sep_key, left_child: left_child }) else DbError.Oom
+            _ = try list_push(inout out, InternalEntry { sep_key: e.sep_key, left_child: right_pid }) else DbError.Oom
+            inserted = true
+        } else {
+            _ = try list_push(inout out, e) else DbError.Oom
+        }
+        i = i +% 1
+    }
+    if not inserted {
+        _ = try list_push(inout out, InternalEntry { sep_key: sep_key, left_child: left_child }) else DbError.Oom
+        new_right = right_pid
+    }
+    return ok(new_right)
+}
+
+fn put_rec(
+    p: inout Pager,
+    pid: Int,
+    key: Int,
+    val: read Bytes,
+    reject_dup: Bool,
+    depth: Int
+) -> Result(InsertRes, DbError) with Files {
+    if depth >= 32 {
+        return err(DbError.Corrupt)
+    }
+    let page = try Pager.read_page(inout p, pid)
+    let hdr = try read_page_hdr(read page)
+    let max_c = Pager.max_leaf_cells(read p)
+    if hdr.page_type == PAGE_LEAF {
+        with var cells = try list_new(KvEntry, hdr.cell_count +% 2) else DbError.Oom {
+            let next_leaf = try decode_leaf_cells(read page, inout cells)
+            with var updated = try list_new(KvEntry, hdr.cell_count +% 2) else DbError.Oom {
+                try insert_leaf_sorted(read cells, key, read val, reject_dup, inout updated)
+                if leaf_fits(read updated, max_c) {
+                    let np = try encode_leaf_page(read updated, next_leaf)
+                    try Pager.write_page(inout p, pid, read np)
+                    return ok(InsertRes { promoted: false, sep_key: 0, right_pid: 0 })
+                }
+                let total = list_len(read updated)
+                if total < 2 {
+                    return err(DbError.Constraint)
+                }
+                let mid = total >> 1
+                let rpid = try Pager.alloc_page(inout p)
+                var sep = 0
+                with var left_l = try list_new(KvEntry, mid +% 1) else DbError.Oom {
+                    with var right_l = try list_new(KvEntry, total -% mid +% 1) else DbError.Oom {
+                        var i = 0
+                        while i < total {
+                            let e = try list_get(read updated, i) else DbError.Oom
+                            if i < mid {
+                                _ = try list_push(inout left_l, e) else DbError.Oom
+                            } else {
+                                if i == mid {
+                                    sep = e.key
+                                }
+                                _ = try list_push(inout right_l, e) else DbError.Oom
+                            }
+                            i = i +% 1
+                        }
+                        let lp = try encode_leaf_page(read left_l, rpid)
+                        let rp = try encode_leaf_page(read right_l, next_leaf)
+                        try Pager.write_page(inout p, pid, read lp)
+                        try Pager.write_page(inout p, rpid, read rp)
+                    } close list_free(take right_l)
+                } close list_free(take left_l)
+                return ok(InsertRes { promoted: true, sep_key: sep, right_pid: rpid })
+            } close list_free(take updated)
+        } close list_free(take cells)
+    }
+    if hdr.page_type != PAGE_INTERNAL {
+        return err(DbError.Corrupt)
+    }
+    with var icells = try list_new(InternalEntry, hdr.cell_count +% 2) else DbError.Oom {
+        let rchild = try decode_internal_cells(read page, inout icells)
+        let child_pid = try find_child_for_key(read icells, rchild, key)
+        let cres = try put_rec(inout p, child_pid, key, read val, reject_dup, depth +% 1)
+        if not cres.promoted {
+            return ok(cres)
+        }
+        with var updated = try list_new(InternalEntry, hdr.cell_count +% 2) else DbError.Oom {
+            let new_right = try insert_internal_sorted(read icells, cres.sep_key, child_pid, cres.right_pid, rchild, inout updated)
+            if internal_fits(read updated, max_c) {
+                let np = try encode_internal_page(read updated, new_right)
+                try Pager.write_page(inout p, pid, read np)
+                return ok(InsertRes { promoted: false, sep_key: 0, right_pid: 0 })
+            }
+            let total = list_len(read updated)
+            let mid = total >> 1
+            let mid_e = try list_get(read updated, mid) else DbError.Oom
+            let rpid = try Pager.alloc_page(inout p)
+            with var left_i = try list_new(InternalEntry, mid +% 1) else DbError.Oom {
+                with var right_i = try list_new(InternalEntry, total -% mid +% 1) else DbError.Oom {
+                    var i = 0
+                    while i < total {
+                        let e = try list_get(read updated, i) else DbError.Oom
+                        if i < mid {
+                            _ = try list_push(inout left_i, e) else DbError.Oom
+                        } else if i > mid {
+                            _ = try list_push(inout right_i, e) else DbError.Oom
+                        }
+                        i = i +% 1
+                    }
+                    let lp = try encode_internal_page(read left_i, mid_e.left_child)
+                    let rp = try encode_internal_page(read right_i, new_right)
+                    try Pager.write_page(inout p, pid, read lp)
+                    try Pager.write_page(inout p, rpid, read rp)
+                } close list_free(take right_i)
+            } close list_free(take left_i)
+            return ok(InsertRes { promoted: true, sep_key: mid_e.sep_key, right_pid: rpid })
+        } close list_free(take updated)
+    } close list_free(take icells)
+}
+
+pub fn put_key(
+    p: inout Pager,
+    root_pid: Int,
+    key: Int,
+    val: read Bytes,
+    reject_dup: Bool
+) -> Result(Int, DbError) with Files {
+    if bytes_len(read val) > PAGE_SIZE -% 64 {
+        return err(DbError.Constraint)
+    }
+    let res = try put_rec(inout p, root_pid, key, read val, reject_dup, 0)
+    if not res.promoted {
+        return ok(root_pid)
+    }
+    let new_root = try Pager.alloc_page(inout p)
+    with var root_cells = try list_new(InternalEntry, 1) else DbError.Oom {
+        _ = try list_push(inout root_cells, InternalEntry { sep_key: res.sep_key, left_child: root_pid }) else DbError.Oom
+        let rp = try encode_internal_page(read root_cells, res.right_pid)
+        try Pager.write_page(inout p, new_root, read rp)
+    } close list_free(take root_cells)
+    return ok(new_root)
+}
+
+pub fn delete_key(p: inout Pager, root_pid: Int, key: Int) -> Result(Bool, DbError) with Files {
+    let lpid = try find_leaf_page(inout p, root_pid, key)
+    let page = try Pager.read_page(inout p, lpid)
+    with var cells = try list_new(KvEntry, 16) else DbError.Oom {
+        let next_leaf = try decode_leaf_cells(read page, inout cells)
+        let n = list_len(read cells)
+        var found = false
+        with var kept = try list_new(KvEntry, n +% 1) else DbError.Oom {
+            var i = 0
+            while i < n {
+                let e = try list_get(read cells, i) else DbError.Oom
+                if e.key == key {
+                    found = true
+                } else {
+                    _ = try list_push(inout kept, e) else DbError.Oom
+                }
+                i = i +% 1
+            }
+            if found {
+                let np = try encode_leaf_page(read kept, next_leaf)
+                try Pager.write_page(inout p, lpid, read np)
+            }
+        } close list_free(take kept)
+        return ok(found)
+    } close list_free(take cells)
+}
+
+pub fn scan_all(p: inout Pager, root_pid: Int, out: inout List(KvEntry)) -> Result(Unit, DbError) with Files {
+    list_clear(inout out)
+    var cur = try find_leftmost_leaf(inout p, root_pid)
+    var steps = 0
+    while cur > 0 and steps < 1048576 {
+        let page = try Pager.read_page(inout p, cur)
+        with var cells = try list_new(KvEntry, 16) else DbError.Oom {
+            let next_leaf = try decode_leaf_cells(read page, inout cells)
+            let n = list_len(read cells)
+            var i = 0
+            while i < n {
+                let e = try list_get(read cells, i) else DbError.Oom
+                _ = try list_push(inout out, e) else DbError.Oom
+                i = i +% 1
+            }
+            cur = next_leaf
+        } close list_free(take cells)
+        steps = steps +% 1
+    }
+    return ok(())
+}
+
+test "btree handles multi-level leaf and internal splits, lookups, updates, deletes, and ordered scans" {
+    handle Files with MockFiles {
+        let path = "/test_btree.db"
+        with var p = try Pager.open_pager(read path, DbConfig { checkpoint_frames: 64, max_leaf_cells: 4 }) else 1 {
+            Pager.begin_txn(inout p)
+            var root = try create_empty_tree(inout p) else 2
+            var i = 30
+            while i >= 1 {
+                with var row = try list_new(SqlVal, 2) else 3 {
+                    _ = try list_push(inout row, Types.val_int(i)) else 4
+                    _ = try list_push(inout row, Types.val_text("row")) else 5
+                    let enc = try encode_row(read row) else 6
+                    root = try put_key(inout p, root, i, read enc, true) else 7
+                } close list_free(take row)
+                i = i -% 1
+            }
+            match put_key(inout p, root, 15, "dup", true) {
+                ok(_) => {
+                    expect(false)
+                }
+                err(e) => {
+                    expect(Eq.eq(read e, read DbError.DuplicateKey))
+                }
+            }
+            try Pager.commit_txn(inout p) else 8
+            expect(root > 1)
+            let got15 = try get_key(inout p, root, 15) else 9
+            with var dec = try list_new(SqlVal, 2) else 10 {
+                try decode_row(read got15, inout dec) else 11
+                expect_eq(list_len(read dec), 2)
+                let v0 = try list_get(read dec, 0) else 12
+                expect_eq(v0.i, 15)
+            } close list_free(take dec)
+            Pager.begin_txn(inout p)
+            expect(try delete_key(inout p, root, 15) else 13)
+            expect(not (try delete_key(inout p, root, 15) else 14))
+            try Pager.commit_txn(inout p) else 15
+            with var all = try list_new(KvEntry, 32) else 16 {
+                try scan_all(inout p, root, inout all) else 17
+                expect_eq(list_len(read all), 29)
+                let first = try list_get(read all, 0) else 18
+                let last = try list_get(read all, 28) else 19
+                expect_eq(first.key, 1)
+                expect_eq(last.key, 30)
+            } close list_free(take all)
+        } close Pager.close_pager(take p)
+    }
+}
