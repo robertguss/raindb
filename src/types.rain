@@ -1,0 +1,206 @@
+module Types
+
+derive(Eq)
+pub enum DbError {
+    Oom,
+    Io(Int),
+    Corrupt,
+    TxnConflict,
+    Syntax,
+    Runtime,
+    Protocol,
+    Incomplete,
+    NotFound,
+    DuplicateKey,
+    Constraint,
+    DivZero
+}
+
+pub const PAGE_SIZE: Int = 4096
+pub const COL_INT: Int = 1
+pub const COL_FLOAT: Int = 2
+pub const COL_TEXT: Int = 3
+pub const COL_BOOL: Int = 4
+pub const VAL_NULL: Int = 0
+pub const VAL_INT: Int = 1
+pub const VAL_FLOAT: Int = 2
+pub const VAL_TEXT: Int = 3
+pub const VAL_BOOL: Int = 4
+
+pub struct SqlVal {
+    tag: Int,
+    i: Int,
+    f: Float64,
+    s: Bytes,
+    b: Bool
+}
+
+pub struct ColDef {
+    name: Bytes,
+    col_type: Int,
+    is_pk: Bool,
+    not_null: Bool
+}
+
+pub value struct DbConfig {
+    checkpoint_frames: Int,
+    max_leaf_cells: Int
+}
+
+pub fn val_null() -> SqlVal {
+    return SqlVal { tag: VAL_NULL, i: 0, f: 0.0, s: "", b: false }
+}
+
+pub fn val_int(n: Int) -> SqlVal {
+    return SqlVal { tag: VAL_INT, i: n, f: 0.0, s: "", b: false }
+}
+
+pub fn val_float(x: Float64) -> SqlVal {
+    return SqlVal { tag: VAL_FLOAT, i: 0, f: x, s: "", b: false }
+}
+
+pub fn val_text(t: take Bytes) -> SqlVal {
+    return SqlVal { tag: VAL_TEXT, i: 0, f: 0.0, s: t, b: false }
+}
+
+pub fn val_bool(v: Bool) -> SqlVal {
+    return SqlVal { tag: VAL_BOOL, i: 0, f: 0.0, s: "", b: v }
+}
+
+pub fn default_config() -> DbConfig {
+    return DbConfig { checkpoint_frames: 128, max_leaf_cells: 0 }
+}
+
+pub fn vopr_config() -> DbConfig {
+    return DbConfig { checkpoint_frames: 4, max_leaf_cells: 4 }
+}
+
+pub fn col_type_pg_oid(ct: Int) -> Int {
+    if ct == COL_INT {
+        return 20
+    }
+    if ct == COL_FLOAT {
+        return 701
+    }
+    if ct == COL_BOOL {
+        return 16
+    }
+    return 25
+}
+
+pub fn col_type_name(ct: Int) -> Slice(static) {
+    if ct == COL_INT {
+        return str_slice("INTEGER")
+    }
+    if ct == COL_FLOAT {
+        return str_slice("FLOAT")
+    }
+    if ct == COL_BOOL {
+        return str_slice("BOOLEAN")
+    }
+    return str_slice("TEXT")
+}
+
+pub fn clone_val(v: read SqlVal) -> Result(SqlVal, DbError) {
+    if v.tag == VAL_TEXT {
+        let cp = try bytes_clone(read v.s) else DbError.Oom
+        return ok(val_text(take cp))
+    }
+    return ok(SqlVal { tag: v.tag, i: v.i, f: v.f, s: "", b: v.b })
+}
+
+pub fn clone_col_def(c: read ColDef) -> Result(ColDef, DbError) {
+    let nm = try bytes_clone(read c.name) else DbError.Oom
+    return ok(ColDef { name: nm, col_type: c.col_type, is_pk: c.is_pk, not_null: c.not_null })
+}
+
+pub fn val_cmp(a: read SqlVal, b: read SqlVal) -> Int {
+    if a.tag == VAL_NULL and b.tag == VAL_NULL {
+        return 0
+    }
+    if a.tag == VAL_NULL {
+        return -1
+    }
+    if b.tag == VAL_NULL {
+        return 1
+    }
+    if a.tag == VAL_INT and b.tag == VAL_INT {
+        if a.i < b.i {
+            return -1
+        }
+        if a.i > b.i {
+            return 1
+        }
+        return 0
+    }
+    if a.tag == VAL_INT and b.tag == VAL_FLOAT {
+        return Ord.cmp(int_to_float(a.i), b.f)
+    }
+    if a.tag == VAL_FLOAT and b.tag == VAL_INT {
+        return Ord.cmp(a.f, int_to_float(b.i))
+    }
+    if a.tag == VAL_FLOAT and b.tag == VAL_FLOAT {
+        return Ord.cmp(a.f, b.f)
+    }
+    if a.tag == VAL_TEXT and b.tag == VAL_TEXT {
+        return Ord.cmp(read a.s, read b.s)
+    }
+    if a.tag == VAL_BOOL and b.tag == VAL_BOOL {
+        if a.b == b.b {
+            return 0
+        }
+        if a.b {
+            return 1
+        }
+        return -1
+    }
+    if a.tag < b.tag {
+        return -1
+    }
+    return 1
+}
+
+pub fn sqlstate_for(e: read DbError) -> Slice(static) {
+    match e {
+        DbError.Syntax => {
+            return str_slice("42601")
+        }
+        DbError.NotFound => {
+            return str_slice("42P01")
+        }
+        DbError.DuplicateKey => {
+            return str_slice("23505")
+        }
+        DbError.Constraint => {
+            return str_slice("23502")
+        }
+        DbError.DivZero => {
+            return str_slice("22012")
+        }
+        DbError.TxnConflict => {
+            return str_slice("40001")
+        }
+        DbError.Corrupt => {
+            return str_slice("XX001")
+        }
+        DbError.Oom => {
+            return str_slice("53200")
+        }
+        _ => {
+            return str_slice("XX000")
+        }
+    }
+}
+
+test "types value comparison and OID mapping" {
+    expect_eq(col_type_pg_oid(COL_INT), 20)
+    expect_eq(col_type_pg_oid(COL_FLOAT), 701)
+    expect_eq(col_type_pg_oid(COL_TEXT), 25)
+    expect_eq(col_type_pg_oid(COL_BOOL), 16)
+    let a = val_int(10)
+    let b = val_float(10.5)
+    expect_eq(val_cmp(read a, read b), -1)
+    let s1 = val_text("alpha")
+    let s2 = val_text("beta")
+    expect_eq(val_cmp(read s1, read s2), -1)
+}

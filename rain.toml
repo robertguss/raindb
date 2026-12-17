@@ -1,0 +1,6 @@
+[package]
+name = "raindb"
+version = "0.1.0"
+src_dir = "src"
+
+[dependencies]

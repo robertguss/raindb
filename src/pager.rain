@@ -1,0 +1,766 @@
+module Pager
+
+import std.Sort
+import Types
+import Crc32
+
+const DB_MAGIC: Int = 0x5241494E
+const WAL_MAGIC: Int = 0x5257414C
+const FRAME_MAGIC: Int = 0x5246524D
+const FORMAT_VER: Int = 1
+
+wire(le) struct DbFileHeader {
+    magic: u32,
+    version: u16,
+    page_size: u16,
+    page_count: u32,
+    catalog_root: u32,
+    next_table_id: u32,
+    wal_salt: u32,
+    reserved: u32,
+    header_crc: u32
+}
+
+wire(le) struct WalHeader {
+    magic: u32,
+    version: u16,
+    page_size: u16,
+    salt: u32,
+    header_crc: u32
+}
+
+wire(le) struct WalFrameHeader {
+    magic: u32,
+    page_id: u32,
+    db_page_count: u32,
+    salt: u32,
+    prev_crc: u32,
+    frame_crc: u32
+}
+
+struct WalStagedFrame {
+    page_id: Int,
+    data: Bytes
+}
+
+pub linear struct Pager {
+    db_path: Bytes,
+    wal_path: Bytes,
+    db_file: File,
+    committed: Map(Int, Bytes),
+    dirty: Map(Int, Bytes),
+    wal_dirty: Map(Int, Int),
+    committed_pages: Int,
+    staged_pages: Int,
+    committed_cat_root: Int,
+    staged_cat_root: Int,
+    committed_next_tid: Int,
+    staged_next_tid: Int,
+    wal_salt: Int,
+    wal_end_off: Int,
+    wal_frames: Int,
+    wal_last_crc: Int,
+    in_txn: Bool,
+    cfg: DbConfig
+}
+
+pub fn make_blank_page() -> Result(Bytes, DbError) {
+    with var b = try buf_new(PAGE_SIZE) else DbError.Oom {
+        var i = 0
+        while i < PAGE_SIZE {
+            try buf_push_byte(inout b, 0) else DbError.Oom
+            i = i +% 1
+        }
+        let sl = try buf_slice(read b, 0, PAGE_SIZE) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+fn encode_db_header_page(
+    page_count: Int,
+    cat_root: Int,
+    next_tid: Int,
+    wal_salt: Int
+) -> Result(Bytes, DbError) {
+    with var b = try buf_new(PAGE_SIZE) else DbError.Oom {
+        let pre = DbFileHeader { magic: DB_MAGIC & 0xFFFFFFFF, version: FORMAT_VER & 0xFFFF, page_size: PAGE_SIZE & 0xFFFF, page_count: page_count & 0xFFFFFFFF, catalog_root: cat_root & 0xFFFFFFFF, next_table_id: next_tid & 0xFFFFFFFF, wal_salt: wal_salt & 0xFFFFFFFF, reserved: 0, header_crc: 0 }
+        try wire_append(inout b, pre) else DbError.Oom
+        let pre_sl = try buf_slice(read b, 0, 28) else DbError.Oom
+        let crc = Crc32.checksum_slice(pre_sl)
+        buf_clear(inout b)
+        let full = DbFileHeader { magic: DB_MAGIC & 0xFFFFFFFF, version: FORMAT_VER & 0xFFFF, page_size: PAGE_SIZE & 0xFFFF, page_count: page_count & 0xFFFFFFFF, catalog_root: cat_root & 0xFFFFFFFF, next_table_id: next_tid & 0xFFFFFFFF, wal_salt: wal_salt & 0xFFFFFFFF, reserved: 0, header_crc: crc & 0xFFFFFFFF }
+        try wire_append(inout b, full) else DbError.Oom
+        var i = buf_len(read b)
+        while i < PAGE_SIZE {
+            try buf_push_byte(inout b, 0) else DbError.Oom
+            i = i +% 1
+        }
+        let sl = try buf_slice(read b, 0, PAGE_SIZE) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+fn decode_db_header(page0: read Bytes) -> Result(DbFileHeader, DbError) {
+    if bytes_len(read page0) != PAGE_SIZE {
+        return err(DbError.Corrupt)
+    }
+    let sl = try bytes_slice(read page0, 0, PAGE_SIZE) else DbError.Corrupt
+    let hdr_sz = wire_size(DbFileHeader)
+    if hdr_sz > slice_len(sl) or hdr_sz < 28 {
+        return err(DbError.Corrupt)
+    }
+    let hdr = try wire_decode(DbFileHeader, sl[0 .. hdr_sz]) else DbError.Corrupt
+    if hdr.magic != DB_MAGIC or hdr.version != FORMAT_VER or hdr.page_size != PAGE_SIZE {
+        return err(DbError.Corrupt)
+    }
+    let crc = Crc32.checksum_slice(sl[0 .. 28])
+    if crc != hdr.header_crc {
+        return err(DbError.Corrupt)
+    }
+    if hdr.page_count < 1 {
+        return err(DbError.Corrupt)
+    }
+    return ok(hdr)
+}
+
+fn encode_wal_header(salt: Int, out: inout ByteBuf) -> Result(Int, DbError) {
+    with var b = try buf_new(16) else DbError.Oom {
+        let pre = WalHeader { magic: WAL_MAGIC & 0xFFFFFFFF, version: FORMAT_VER & 0xFFFF, page_size: PAGE_SIZE & 0xFFFF, salt: salt & 0xFFFFFFFF, header_crc: 0 }
+        try wire_append(inout b, pre) else DbError.Oom
+        let pre_sl = try buf_slice(read b, 0, 12) else DbError.Oom
+        let crc = Crc32.checksum_slice(pre_sl)
+        let full = WalHeader { magic: WAL_MAGIC & 0xFFFFFFFF, version: FORMAT_VER & 0xFFFF, page_size: PAGE_SIZE & 0xFFFF, salt: salt & 0xFFFFFFFF, header_crc: crc & 0xFFFFFFFF }
+        try wire_append(inout out, full) else DbError.Oom
+        return ok(crc)
+    } close buf_free(take b)
+}
+
+fn decode_wal_header[r](sl: Slice(r)) -> Result(WalHeader, DbError) {
+    let hsz = wire_size(WalHeader)
+    if slice_len(sl) < hsz or hsz < 12 {
+        return err(DbError.Corrupt)
+    }
+    let wh = try wire_decode(WalHeader, sl[0 .. hsz]) else DbError.Corrupt
+    if wh.magic != WAL_MAGIC or wh.version != FORMAT_VER or wh.page_size != PAGE_SIZE {
+        return err(DbError.Corrupt)
+    }
+    let crc = Crc32.checksum_slice(sl[0 .. 12])
+    if crc != wh.header_crc {
+        return err(DbError.Corrupt)
+    }
+    return ok(wh)
+}
+
+fn compute_frame_crc(
+    page_id: Int,
+    db_page_count: Int,
+    salt: Int,
+    prev_crc: Int,
+    page: read Bytes
+) -> Result(Int, DbError) {
+    with var hb = try buf_new(24) else DbError.Oom {
+        let pre = WalFrameHeader { magic: FRAME_MAGIC & 0xFFFFFFFF, page_id: page_id & 0xFFFFFFFF, db_page_count: db_page_count & 0xFFFFFFFF, salt: salt & 0xFFFFFFFF, prev_crc: prev_crc & 0xFFFFFFFF, frame_crc: 0 }
+        try wire_append(inout hb, pre) else DbError.Oom
+        let hsl = try buf_slice(read hb, 0, 20) else DbError.Oom
+        let c1 = Crc32.update_slice(CRC_INIT, hsl)
+        let c2 = Crc32.update_bytes(c1, read page)
+        return ok(Crc32.finalize(c2))
+    } close buf_free(take hb)
+}
+
+fn append_wal_frame(
+    out: inout ByteBuf,
+    page_id: Int,
+    db_page_count: Int,
+    salt: Int,
+    prev_crc: Int,
+    page: read Bytes
+) -> Result(Int, DbError) {
+    let fcrc = try compute_frame_crc(page_id, db_page_count, salt, prev_crc, read page)
+    let hdr = WalFrameHeader { magic: FRAME_MAGIC & 0xFFFFFFFF, page_id: page_id & 0xFFFFFFFF, db_page_count: db_page_count & 0xFFFFFFFF, salt: salt & 0xFFFFFFFF, prev_crc: prev_crc & 0xFFFFFFFF, frame_crc: fcrc & 0xFFFFFFFF }
+    try wire_append(inout out, hdr) else DbError.Oom
+    try buf_append_bytes(inout out, read page) else DbError.Oom
+    return ok(fcrc)
+}
+
+fn write_all_fd(f: read File, data: read ByteBuf) -> Result(Unit, DbError) with Files {
+    let total = buf_len(read data)
+    if total == 0 {
+        return ok(())
+    }
+    let sl = try buf_slice(read data, 0, total) else DbError.Oom
+    var off = 0
+    while off < total {
+        var step = total -% off
+        if step > 32768 {
+            step = 32768
+        }
+        let end = off +% step
+        if off < 0 or end < off or end > slice_len(sl) {
+            return err(DbError.Io(1))
+        }
+        with var chunk = try buf_new(step) else DbError.Oom {
+            try buf_append_slice(inout chunk, sl[off .. end]) else DbError.Oom
+            let wr = try map_err(file_write_chunk(read f, read chunk), |ec| => DbError.Io(ec))
+            if wr <= 0 {
+                return err(DbError.Io(2))
+            }
+            off = off +% wr
+        } close buf_free(take chunk)
+    }
+    return ok(())
+}
+
+fn read_exact_fd(f: read File, want: Int, out: inout ByteBuf) -> Result(Int, DbError) with Files {
+    buf_clear(inout out)
+    var got = 0
+    while got < want {
+        let rem = want -% got
+        let n = try map_err(file_read_chunk(read f, inout out, rem), |ec| => DbError.Io(ec))
+        if n == 0 {
+            return ok(got)
+        }
+        got = got +% n
+    }
+    return ok(got)
+}
+
+fn make_wal_path(db_path: read Bytes) -> Result(Bytes, DbError) {
+    var wp = try bytes_clone(read db_path) else DbError.Oom
+    try bytes_append(inout wp, ".wal") else DbError.Oom
+    return ok(wp)
+}
+
+fn reset_wal_file(wal_path: read Bytes, salt: Int) -> Result(Int, DbError) with Files {
+    with wf = try map_err(file_open(read wal_path, 1), |ec| => DbError.Io(ec)) {
+        with var hb = try buf_new(16) else DbError.Oom {
+            let hcrc = try encode_wal_header(salt, inout hb)
+            try write_all_fd(read wf, read hb)
+            try map_err(file_sync_fd(read wf), |ec| => DbError.Io(ec))
+            return ok(hcrc)
+        } close buf_free(take hb)
+    } close file_close(take wf)
+}
+
+fn replay_wal_into(p: inout Pager) -> Result(Unit, DbError) with Files {
+    if not file_exists(read p.wal_path) {
+        let hcrc = try reset_wal_file(read p.wal_path, p.wal_salt)
+        p.wal_end_off = wire_size(WalHeader)
+        p.wal_frames = 0
+        p.wal_last_crc = hcrc
+        return ok(())
+    }
+    var valid_hdr = false
+    var cur_crc = 0
+    var cur_off = 0
+    var cur_frames = 0
+    with wf = try map_err(file_open(read p.wal_path, 0), |ec| => DbError.Io(ec)) {
+        let wsz = try map_err(file_size(read wf), |ec| => DbError.Io(ec))
+        let wh_sz = wire_size(WalHeader)
+        let fh_sz = wire_size(WalFrameHeader)
+        let frame_sz = fh_sz +% PAGE_SIZE
+        if wsz >= wh_sz {
+            with var hb = try buf_new(wh_sz) else DbError.Oom {
+                let got_h = try read_exact_fd(read wf, wh_sz, inout hb)
+                if got_h == wh_sz {
+                    let hsl = try buf_slice(read hb, 0, wh_sz) else DbError.Corrupt
+                    match decode_wal_header(hsl) {
+                        ok(wh) => {
+                            if wh.salt == p.wal_salt {
+                                valid_hdr = true
+                                cur_crc = wh.header_crc
+                                cur_off = wh_sz
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+            } close buf_free(take hb)
+        }
+        if valid_hdr {
+            with var staged = try list_new(WalStagedFrame, 8) else DbError.Oom {
+                with var fb = try buf_new(frame_sz) else DbError.Oom {
+                    var scan_crc = cur_crc
+                    var scan_off = wh_sz
+                    var scan_frames = 0
+                    var keep_going = true
+                    while keep_going and scan_off +% frame_sz <= wsz {
+                        let got = try read_exact_fd(read wf, frame_sz, inout fb)
+                        if got != frame_sz {
+                            keep_going = false
+                        } else {
+                            let fsl = try buf_slice(read fb, 0, frame_sz) else DbError.Corrupt
+                            if fh_sz > slice_len(fsl) or frame_sz > slice_len(fsl) {
+                                keep_going = false
+                            } else {
+                                match wire_decode(WalFrameHeader, fsl[0 .. fh_sz]) {
+                                    ok(fh) => {
+                                        if fh.magic != FRAME_MAGIC or fh.salt != p.wal_salt or fh.prev_crc != scan_crc {
+                                            keep_going = false
+                                        } else {
+                                            let pbytes = try bytes_from_slice(fsl[fh_sz .. frame_sz]) else DbError.Oom
+                                            let expect_crc = try compute_frame_crc(fh.page_id, fh.db_page_count, fh.salt, fh.prev_crc, read pbytes)
+                                            if expect_crc != fh.frame_crc {
+                                                keep_going = false
+                                            } else {
+                                                scan_crc = fh.frame_crc
+                                                scan_off = scan_off +% frame_sz
+                                                scan_frames = scan_frames +% 1
+                                                _ = try list_push(inout staged, WalStagedFrame { page_id: fh.page_id, data: pbytes }) else DbError.Oom
+                                                if fh.db_page_count > 0 {
+                                                    let sn = list_len(read staged)
+                                                    var i = 0
+                                                    while i < sn {
+                                                        let sf = try list_get(read staged, i) else DbError.Oom
+                                                        _ = try map_put(inout p.committed, sf.page_id, read sf.data) else DbError.Oom
+                                                        _ = try map_put(inout p.wal_dirty, sf.page_id, 1) else DbError.Oom
+                                                        if sf.page_id == 0 {
+                                                            let dh = try decode_db_header(read sf.data)
+                                                            p.committed_cat_root = dh.catalog_root
+                                                            p.committed_next_tid = dh.next_table_id
+                                                        }
+                                                        i = i +% 1
+                                                    }
+                                                    p.committed_pages = fh.db_page_count
+                                                    cur_crc = scan_crc
+                                                    cur_off = scan_off
+                                                    cur_frames = scan_frames
+                                                    list_clear(inout staged)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    err(_) => {
+                                        keep_going = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } close buf_free(take fb)
+            } close list_free(take staged)
+        }
+    } close file_close(take wf)
+    if not valid_hdr {
+        let hcrc = try reset_wal_file(read p.wal_path, p.wal_salt)
+        p.wal_end_off = wire_size(WalHeader)
+        p.wal_frames = 0
+        p.wal_last_crc = hcrc
+    } else {
+        p.wal_end_off = cur_off
+        p.wal_frames = cur_frames
+        p.wal_last_crc = cur_crc
+    }
+    p.staged_pages = p.committed_pages
+    p.staged_cat_root = p.committed_cat_root
+    p.staged_next_tid = p.committed_next_tid
+    return ok(())
+}
+
+fn make_pager_struct(
+    db_path: take Bytes,
+    wal_path: take Bytes,
+    db_file: take File,
+    committed: take Map(Int, Bytes),
+    page_count: Int,
+    cat_root: Int,
+    next_tid: Int,
+    wal_salt: Int,
+    cfg: DbConfig
+) -> Result(Pager, DbError) with Files {
+    match map_new(Int, Bytes, 16) {
+        ok(dirty) => {
+            match map_new(Int, Int, 16) {
+                ok(wd) => {
+                    return ok(Pager { db_path: db_path, wal_path: wal_path, db_file: db_file, committed: committed, dirty: dirty, wal_dirty: wd, committed_pages: page_count, staged_pages: page_count, committed_cat_root: cat_root, staged_cat_root: cat_root, committed_next_tid: next_tid, staged_next_tid: next_tid, wal_salt: wal_salt, wal_end_off: wire_size(WalHeader), wal_frames: 0, wal_last_crc: 0, in_txn: false, cfg: cfg })
+                }
+                err(_) => {
+                    map_free(take dirty)
+                    map_free(take committed)
+                    file_close(take db_file)
+                    return err(DbError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            map_free(take committed)
+            file_close(take db_file)
+            return err(DbError.Oom)
+        }
+    }
+}
+
+pub fn open_pager(db_path_in: read Bytes, cfg: DbConfig) -> Result(Pager, DbError) with Files {
+    let db_path = try bytes_clone(read db_path_in) else DbError.Oom
+    let wal_path = try make_wal_path(read db_path)
+    let df = try map_err(file_open(read db_path, 3), |ec| => DbError.Io(ec))
+    match file_size(read df) {
+        ok(sz) => {
+            match map_new(Int, Bytes, 32) {
+                ok(committed_init) => {
+                    var committed = committed_init
+                    var pcount = 1
+                    var croot = 0
+                    var ntid = 1
+                    var salt = 1
+                    if sz == 0 {
+                        match encode_db_header_page(1, 0, 1, 1) {
+                            ok(p0) => {
+                                match buf_new(PAGE_SIZE) {
+                                    ok(wb_init) => {
+                                        var wb = wb_init
+                                        defer buf_free(take wb)
+                                        if not is_ok(buf_append_bytes(inout wb, read p0)) {
+                                            map_free(take committed)
+                                            file_close(take df)
+                                            return err(DbError.Oom)
+                                        }
+                                        if not is_ok(file_seek(read df, 0)) or not is_ok(write_all_fd(read df, read wb)) or not is_ok(file_sync_fd(read df)) {
+                                            map_free(take committed)
+                                            file_close(take df)
+                                            return err(DbError.Io(3))
+                                        }
+                                        _ = map_put(inout committed, 0, read p0)
+                                    }
+                                    err(_) => {
+                                        map_free(take committed)
+                                        file_close(take df)
+                                        return err(DbError.Oom)
+                                    }
+                                }
+                            }
+                            err(e) => {
+                                map_free(take committed)
+                                file_close(take df)
+                                return err(e)
+                            }
+                        }
+                    } else if sz >= PAGE_SIZE {
+                        match buf_new(PAGE_SIZE) {
+                            ok(rb_init) => {
+                                var rb = rb_init
+                                defer buf_free(take rb)
+                                if not is_ok(file_seek(read df, 0)) {
+                                    map_free(take committed)
+                                    file_close(take df)
+                                    return err(DbError.Io(4))
+                                }
+                                match read_exact_fd(read df, PAGE_SIZE, inout rb) {
+                                    ok(got) => {
+                                        if got != PAGE_SIZE {
+                                            map_free(take committed)
+                                            file_close(take df)
+                                            return err(DbError.Corrupt)
+                                        }
+                                        match buf_slice(read rb, 0, PAGE_SIZE) {
+                                            ok(rsl) => {
+                                                match bytes_from_slice(rsl) {
+                                                    ok(p0) => {
+                                                        match decode_db_header(read p0) {
+                                                            ok(dh) => {
+                                                                pcount = dh.page_count
+                                                                croot = dh.catalog_root
+                                                                ntid = dh.next_table_id
+                                                                salt = dh.wal_salt
+                                                                _ = map_put(inout committed, 0, read p0)
+                                                            }
+                                                            err(e) => {
+                                                                map_free(take committed)
+                                                                file_close(take df)
+                                                                return err(e)
+                                                            }
+                                                        }
+                                                    }
+                                                    err(_) => {
+                                                        map_free(take committed)
+                                                        file_close(take df)
+                                                        return err(DbError.Oom)
+                                                    }
+                                                }
+                                            }
+                                            err(_) => {
+                                                map_free(take committed)
+                                                file_close(take df)
+                                                return err(DbError.Corrupt)
+                                            }
+                                        }
+                                    }
+                                    err(e) => {
+                                        map_free(take committed)
+                                        file_close(take df)
+                                        return err(e)
+                                    }
+                                }
+                            }
+                            err(_) => {
+                                map_free(take committed)
+                                file_close(take df)
+                                return err(DbError.Oom)
+                            }
+                        }
+                    } else {
+                        map_free(take committed)
+                        file_close(take df)
+                        return err(DbError.Corrupt)
+                    }
+                    var pager = try make_pager_struct(take db_path, take wal_path, take df, take committed, pcount, croot, ntid, salt, cfg)
+                    match replay_wal_into(inout pager) {
+                        ok(_) => {
+                            return ok(pager)
+                        }
+                        err(e) => {
+                            close_pager(take pager)
+                            return err(e)
+                        }
+                    }
+                }
+                err(_) => {
+                    file_close(take df)
+                    return err(DbError.Oom)
+                }
+            }
+        }
+        err(ec) => {
+            file_close(take df)
+            return err(DbError.Io(ec))
+        }
+    }
+}
+
+pub fn close_pager(p: take Pager) -> Unit with Files {
+    let Pager { db_path: _, wal_path: _, db_file: df, committed: c, dirty: d, wal_dirty: wd, committed_pages: _, staged_pages: _, committed_cat_root: _, staged_cat_root: _, committed_next_tid: _, staged_next_tid: _, wal_salt: _, wal_end_off: _, wal_frames: _, wal_last_crc: _, in_txn: _, cfg: _ } = p
+    map_free(take c)
+    map_free(take d)
+    map_free(take wd)
+    file_close(take df)
+}
+
+pub fn page_count(p: read Pager) -> Int {
+    return p.staged_pages
+}
+
+pub fn catalog_root(p: read Pager) -> Int {
+    return p.staged_cat_root
+}
+
+pub fn set_catalog_root(p: inout Pager, root_pid: Int) -> Unit {
+    p.staged_cat_root = root_pid
+}
+
+pub fn alloc_table_id(p: inout Pager) -> Int {
+    let id = p.staged_next_tid
+    p.staged_next_tid = id +% 1
+    return id
+}
+
+pub fn max_leaf_cells(p: read Pager) -> Int {
+    return p.cfg.max_leaf_cells
+}
+
+pub fn is_in_txn(p: read Pager) -> Bool {
+    return p.in_txn
+}
+
+pub fn begin_txn(p: inout Pager) -> Unit {
+    p.in_txn = true
+}
+
+pub fn rollback_txn(p: inout Pager) -> Unit {
+    map_clear(inout p.dirty)
+    p.staged_pages = p.committed_pages
+    p.staged_cat_root = p.committed_cat_root
+    p.staged_next_tid = p.committed_next_tid
+    p.in_txn = false
+}
+
+pub fn alloc_page(p: inout Pager) -> Result(Int, DbError) {
+    let pid = p.staged_pages
+    let blank = try make_blank_page()
+    _ = try map_put(inout p.dirty, pid, read blank) else DbError.Oom
+    p.staged_pages = pid +% 1
+    return ok(pid)
+}
+
+pub fn write_page(p: inout Pager, pid: Int, data: read Bytes) -> Result(Unit, DbError) {
+    if pid < 0 or pid >= p.staged_pages or bytes_len(read data) != PAGE_SIZE {
+        return err(DbError.Corrupt)
+    }
+    _ = try map_put(inout p.dirty, pid, read data) else DbError.Oom
+    return ok(())
+}
+
+pub fn read_page(p: inout Pager, pid: Int) -> Result(Bytes, DbError) with Files {
+    if pid < 0 or pid >= p.staged_pages {
+        return err(DbError.Corrupt)
+    }
+    match map_get(read p.dirty, pid) {
+        ok(b) => {
+            return ok(b)
+        }
+        err(_) => {
+        }
+    }
+    match map_get(read p.committed, pid) {
+        ok(b) => {
+            return ok(b)
+        }
+        err(_) => {
+        }
+    }
+    let off = pid *% PAGE_SIZE
+    _ = try map_err(file_seek(read p.db_file, off), |ec| => DbError.Io(ec))
+    with var rb = try buf_new(PAGE_SIZE) else DbError.Oom {
+        let got = try read_exact_fd(read p.db_file, PAGE_SIZE, inout rb)
+        if got != PAGE_SIZE {
+            return err(DbError.Corrupt)
+        }
+        let rsl = try buf_slice(read rb, 0, PAGE_SIZE) else DbError.Corrupt
+        let pb = try bytes_from_slice(rsl) else DbError.Oom
+        _ = try map_put(inout p.committed, pid, read pb) else DbError.Oom
+        return ok(pb)
+    } close buf_free(take rb)
+}
+
+pub fn checkpoint(p: inout Pager) -> Result(Unit, DbError) with Files {
+    if map_len(read p.wal_dirty) == 0 and p.wal_frames == 0 {
+        return ok(())
+    }
+    with var pids = try map_keys(read p.wal_dirty) else DbError.Oom {
+        Sort.sort_list(inout pids)
+        let n = list_len(read pids)
+        var i = 0
+        with var wb = try buf_new(PAGE_SIZE) else DbError.Oom {
+            while i < n {
+                let pid = try list_get(read pids, i) else DbError.Oom
+                match map_get(read p.committed, pid) {
+                    ok(pb) => {
+                        buf_clear(inout wb)
+                        try buf_append_bytes(inout wb, read pb) else DbError.Oom
+                        _ = try map_err(file_seek(read p.db_file, pid *% PAGE_SIZE), |ec| => DbError.Io(ec))
+                        try write_all_fd(read p.db_file, read wb)
+                    }
+                    err(_) => {
+                        return err(DbError.Corrupt)
+                    }
+                }
+                i = i +% 1
+            }
+        } close buf_free(take wb)
+    } close list_free(take pids)
+    try map_err(file_sync_fd(read p.db_file), |ec| => DbError.Io(ec))
+    let hcrc = try reset_wal_file(read p.wal_path, p.wal_salt)
+    map_clear(inout p.wal_dirty)
+    p.wal_end_off = wire_size(WalHeader)
+    p.wal_frames = 0
+    p.wal_last_crc = hcrc
+    return ok(())
+}
+
+pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
+    let meta_changed = p.staged_pages != p.committed_pages or p.staged_cat_root != p.committed_cat_root or p.staged_next_tid != p.committed_next_tid
+    if map_len(read p.dirty) == 0 and not meta_changed {
+        p.in_txn = false
+        return ok(())
+    }
+    let p0 = try encode_db_header_page(p.staged_pages, p.staged_cat_root, p.staged_next_tid, p.wal_salt)
+    _ = try map_put(inout p.dirty, 0, read p0) else DbError.Oom
+    with var pids = try map_keys(read p.dirty) else DbError.Oom {
+        Sort.sort_list(inout pids)
+        let n = list_len(read pids)
+        let fh_sz = wire_size(WalFrameHeader)
+        let frame_sz = fh_sz +% PAGE_SIZE
+        with var batch = try buf_new(n *% frame_sz) else DbError.Oom {
+            var cur_crc = p.wal_last_crc
+            var i = 0
+            while i < n {
+                let pid = try list_get(read pids, i) else DbError.Oom
+                let pb = try map_get(read p.dirty, pid) else DbError.Corrupt
+                var commit_pc = 0
+                if i +% 1 == n {
+                    commit_pc = p.staged_pages
+                }
+                cur_crc = try append_wal_frame(inout batch, pid, commit_pc, p.wal_salt, cur_crc, read pb)
+                i = i +% 1
+            }
+            with wf = try map_err(file_open(read p.wal_path, 3), |ec| => DbError.Io(ec)) {
+                _ = try map_err(file_seek(read wf, p.wal_end_off), |ec| => DbError.Io(ec))
+                try write_all_fd(read wf, read batch)
+                try map_err(file_sync_fd(read wf), |ec| => DbError.Io(ec))
+            } close file_close(take wf)
+            var j = 0
+            while j < n {
+                let pid = try list_get(read pids, j) else DbError.Oom
+                let pb = try map_get(read p.dirty, pid) else DbError.Corrupt
+                _ = try map_put(inout p.committed, pid, read pb) else DbError.Oom
+                _ = try map_put(inout p.wal_dirty, pid, 1) else DbError.Oom
+                j = j +% 1
+            }
+            p.wal_end_off = p.wal_end_off +% buf_len(read batch)
+            p.wal_frames = p.wal_frames +% n
+            p.wal_last_crc = cur_crc
+            p.committed_pages = p.staged_pages
+            p.committed_cat_root = p.staged_cat_root
+            p.committed_next_tid = p.staged_next_tid
+            map_clear(inout p.dirty)
+            p.in_txn = false
+        } close buf_free(take batch)
+    } close list_free(take pids)
+    if p.wal_frames >= p.cfg.checkpoint_frames {
+        _ = checkpoint(inout p)
+    }
+    return ok(())
+}
+
+test "pager WAL commit, rollback, torn-tail discard, and checkpoint recovery" {
+    handle Files with MockFiles {
+        let path = "/test_pager.db"
+        let wpath = "/test_pager.db.wal"
+        with var p = try open_pager(read path, DbConfig { checkpoint_frames: 10, max_leaf_cells: 4 }) else 1 {
+            begin_txn(inout p)
+            let pid = try alloc_page(inout p) else 2
+            expect_eq(pid, 1)
+            var page = try make_blank_page() else 3
+            try bytes_append(inout page, "") else 4
+            with var pb = try buf_new(PAGE_SIZE) else 5 {
+                try buf_append_bytes(inout pb, "RAINDB_PAGE_1") else 6
+                var i = buf_len(read pb)
+                while i < PAGE_SIZE {
+                    try buf_push_byte(inout pb, 0) else 7
+                    i = i +% 1
+                }
+                let psl = try buf_slice(read pb, 0, PAGE_SIZE) else 8
+                let pbytes = try bytes_from_slice(psl) else 9
+                try write_page(inout p, pid, read pbytes) else 10
+            } close buf_free(take pb)
+            set_catalog_root(inout p, pid)
+            try commit_txn(inout p) else 11
+            begin_txn(inout p)
+            let pid2 = try alloc_page(inout p) else 12
+            expect_eq(pid2, 2)
+            rollback_txn(inout p)
+            expect_eq(page_count(read p), 2)
+        } close close_pager(take p)
+        with wf = try file_open(read wpath, 2) else 13 {
+            with var garbage = try buf_new(64) else 14 {
+                try buf_append_bytes(inout garbage, "TORN_WAL_TAIL_BYTES") else 15
+                _ = try file_write_chunk(read wf, read garbage) else 16
+            } close buf_free(take garbage)
+        } close file_close(take wf)
+        with var p2 = try open_pager(read path, DbConfig { checkpoint_frames: 10, max_leaf_cells: 4 }) else 17 {
+            expect_eq(page_count(read p2), 2)
+            expect_eq(catalog_root(read p2), 1)
+            let got = try read_page(inout p2, 1) else 18
+            let gsl = try bytes_slice(read got, 0, 13) else 19
+            expect(slice_eq(gsl, str_slice("RAINDB_PAGE_1")))
+            try checkpoint(inout p2) else 20
+        } close close_pager(take p2)
+        with var p3 = try open_pager(read path, DbConfig { checkpoint_frames: 10, max_leaf_cells: 4 }) else 21 {
+            expect_eq(page_count(read p3), 2)
+            expect_eq(catalog_root(read p3), 1)
+            let got3 = try read_page(inout p3, 1) else 22
+            let g3sl = try bytes_slice(read got3, 0, 13) else 23
+            expect(slice_eq(g3sl, str_slice("RAINDB_PAGE_1")))
+        } close close_pager(take p3)
+    }
+}

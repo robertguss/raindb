@@ -1,0 +1,55 @@
+module Crc32
+
+pub const CRC_INIT: Int = 0xFFFFFFFF
+
+pub fn update_slice[r](crc_in: Int, data: Slice(r)) -> Int {
+    var crc = crc_in & 0xFFFFFFFF
+    let n = slice_len(data)
+    var i = 0
+    while i < n {
+        let b = data[i] & 0xFF
+        crc = (crc ^ b) & 0xFFFFFFFF
+        var bit = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = ((crc >> 1) ^ 0xEDB88320) & 0xFFFFFFFF
+            } else {
+                crc = (crc >> 1) & 0xFFFFFFFF
+            }
+            bit = bit +% 1
+        }
+        i = i + 1
+    }
+    return crc
+}
+
+pub fn update_bytes(crc_in: Int, data: read Bytes) -> Int {
+    match bytes_slice(read data, 0, bytes_len(read data)) {
+        ok(sl) => {
+            return update_slice(crc_in, sl)
+        }
+        err(_) => {
+            return crc_in & 0xFFFFFFFF
+        }
+    }
+}
+
+pub fn finalize(crc_in: Int) -> Int {
+    return (crc_in ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+pub fn checksum_slice[r](data: Slice(r)) -> Int {
+    return finalize(update_slice(CRC_INIT, data))
+}
+
+pub fn checksum_bytes(data: read Bytes) -> Int {
+    return finalize(update_bytes(CRC_INIT, read data))
+}
+
+test "crc32 matches IEEE 802.3 standard vector" {
+    expect_eq(checksum_slice(str_slice("123456789")), 0xCBF43926)
+    expect_eq(checksum_slice(str_slice("")), 0x00000000)
+    let s1 = update_slice(CRC_INIT, str_slice("1234"))
+    let s2 = update_slice(s1, str_slice("56789"))
+    expect_eq(finalize(s2), 0xCBF43926)
+}
