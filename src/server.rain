@@ -1,0 +1,558 @@
+module Server
+
+import Types
+import Pager
+import SqlLex
+import SqlParse
+import SqlEval
+import PgWire
+
+pub linear struct DbEngine {
+    pager: Pager,
+    txn_owner: Int,
+    txn_failed: Bool
+}
+
+struct DbReq {
+    active: Bool,
+    cid: Int,
+    started: Bool,
+    disconnect: Bool,
+    rx_data: Bytes
+}
+
+struct DbRep {
+    ready: Bool,
+    cid: Int,
+    reply: Bytes,
+    consumed: Int,
+    started: Bool,
+    want_close: Bool
+}
+
+struct DbMail {
+    req: DbReq,
+    rep: DbRep,
+    txn_owner: Int,
+    next_cid: Int
+}
+
+struct WorkerTake {
+    stop: Bool,
+    cid: Int,
+    started: Bool,
+    disconnect: Bool,
+    rx_data: Bytes
+}
+
+struct ClientStepOut {
+    reply: Bytes,
+    consumed: Int,
+    started: Bool,
+    want_close: Bool
+}
+
+pub fn open_engine(db_path: read Bytes, cfg: DbConfig) -> Result(DbEngine, DbError) with Files {
+    let p = try Pager.open_pager(read db_path, cfg)
+    return ok(DbEngine { pager: p, txn_owner: 0, txn_failed: false })
+}
+
+pub fn close_engine(eng: take DbEngine) -> Unit with Files {
+    let DbEngine { pager: p_in, txn_owner: _, txn_failed: _ } = eng
+    var p = p_in
+    _ = Pager.checkpoint(inout p)
+    Pager.close_pager(take p)
+}
+
+fn empty_req() -> DbReq {
+    return DbReq { active: false, cid: 0, started: false, disconnect: false, rx_data: "" }
+}
+
+fn empty_rep() -> DbRep {
+    return DbRep { ready: false, cid: 0, reply: "", consumed: 0, started: false, want_close: false }
+}
+
+fn err_msg_for(e: read DbError) -> Slice(static) {
+    match e {
+        DbError.Syntax => {
+            return str_slice("syntax error in SQL statement")
+        }
+        DbError.NotFound => {
+            return str_slice("relation or column does not exist")
+        }
+        DbError.DuplicateKey => {
+            return str_slice("duplicate key value violates unique constraint")
+        }
+        DbError.Constraint => {
+            return str_slice("constraint violation or type mismatch")
+        }
+        DbError.DivZero => {
+            return str_slice("division by zero")
+        }
+        DbError.TxnConflict => {
+            return str_slice("could not serialize access due to concurrent transaction")
+        }
+        DbError.Corrupt => {
+            return str_slice("storage page corruption detected")
+        }
+        DbError.Oom => {
+            return str_slice("out of memory")
+        }
+        _ => {
+            return str_slice("database execution error")
+        }
+    }
+}
+
+fn run_sql_string(eng: inout DbEngine, cid: Int, sql: read Bytes, out: inout ByteBuf) -> Result(Unit, DbError) with Files {
+    let sl = try bytes_slice(read sql, 0, bytes_len(read sql)) else DbError.Oom
+    with var toks = try list_new(SqlToken, 32) else DbError.Oom {
+        match SqlLex.tokenize(sl, inout toks) {
+            ok(_) => {
+                var pos = 0
+                var ran_any = false
+                var stop_err = false
+                while not stop_err {
+                    match SqlParse.parse_next(read toks, inout pos) {
+                        ok(st_in) => {
+                            with st = st_in {
+                                let meta = try SqlParse.stmt_meta(read st)
+                                if meta.kind == STMT_EMPTY {
+                                    if not ran_any {
+                                        try PgWire.write_empty_query(inout out)
+                                    }
+                                    break
+                                }
+                                ran_any = true
+                                if eng.txn_owner == cid and eng.txn_failed and meta.kind != STMT_ROLLBACK {
+                                    try PgWire.write_error_response(inout out, str_slice("25P02"), str_slice("current transaction is aborted, commands ignored until end of transaction block"))
+                                    stop_err = true
+                                } else {
+                                    var in_txn = eng.txn_owner == cid
+                                    match SqlEval.exec_stmt(inout eng.pager, read st, inout in_txn) {
+                                        ok(qr_in) => {
+                                            with qr = qr_in {
+                                                try PgWire.write_query_result(inout out, read qr)
+                                            } close SqlEval.free_result(take qr)
+                                            if in_txn {
+                                                eng.txn_owner = cid
+                                                if meta.kind == STMT_ROLLBACK {
+                                                    eng.txn_failed = false
+                                                }
+                                            } else if eng.txn_owner == cid {
+                                                eng.txn_owner = 0
+                                                eng.txn_failed = false
+                                            }
+                                        }
+                                        err(e) => {
+                                            if eng.txn_owner == cid {
+                                                eng.txn_failed = true
+                                            }
+                                            try PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
+                                            stop_err = true
+                                        }
+                                    }
+                                }
+                            } close SqlParse.free_parsed_stmt(take st)
+                        }
+                        err(e) => {
+                            if eng.txn_owner == cid {
+                                eng.txn_failed = true
+                            }
+                            try PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
+                            stop_err = true
+                        }
+                    }
+                }
+            }
+            err(e) => {
+                if eng.txn_owner == cid {
+                    eng.txn_failed = true
+                }
+                try PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
+            }
+        }
+    } close list_free(take toks)
+    var status = 'I'
+    if eng.txn_owner == cid {
+        if eng.txn_failed {
+            status = 'E'
+        } else {
+            status = 'T'
+        }
+    }
+    try PgWire.write_ready_for_query(inout out, status)
+    return ok(())
+}
+
+fn process_rx_bytes(
+    eng: inout DbEngine,
+    cid: Int,
+    rx_data: read Bytes,
+    started_in: Bool
+) -> Result(ClientStepOut, DbError) with Files {
+    let n = bytes_len(read rx_data)
+    let sl = try bytes_slice(read rx_data, 0, n) else DbError.Oom
+    var started = started_in
+    var want_close = false
+    var pos = 0
+    with var out = try buf_new(256) else DbError.Oom {
+        while pos < n and not want_close {
+            if pos < 0 or pos > n or n > slice_len(sl) {
+                break
+            }
+            let rem = sl[pos .. n]
+            if not started {
+                match PgWire.parse_startup(rem) {
+                    ok(fr) => {
+                        if fr.kind == FRAME_INCOMPLETE {
+                            break
+                        }
+                        pos = pos +% fr.consumed
+                        if fr.kind == FRAME_SSL {
+                            try buf_push_byte(inout out, 'N') else DbError.Oom
+                        } else if fr.kind == FRAME_CANCEL {
+                            want_close = true
+                        } else if fr.kind == FRAME_STARTUP {
+                            started = true
+                            try PgWire.write_startup_reply(inout out, cid)
+                        }
+                    }
+                    err(_) => {
+                        want_close = true
+                    }
+                }
+            } else {
+                match PgWire.parse_msg(rem) {
+                    ok(fr) => {
+                        if fr.kind == FRAME_INCOMPLETE {
+                            break
+                        }
+                        pos = pos +% fr.consumed
+                        if fr.kind == FRAME_TERMINATE {
+                            want_close = true
+                        } else if fr.kind == FRAME_SYNC {
+                            var st_ch = 'I'
+                            if eng.txn_owner == cid {
+                                if eng.txn_failed {
+                                    st_ch = 'E'
+                                } else {
+                                    st_ch = 'T'
+                                }
+                            }
+                            try PgWire.write_ready_for_query(inout out, st_ch)
+                        } else if fr.kind == FRAME_QUERY {
+                            try run_sql_string(inout eng, cid, read fr.sql, inout out)
+                        } else {
+                            try PgWire.write_error_response(inout out, str_slice("0A000"), str_slice("extended query protocol not yet implemented; use simple query"))
+                            var st_ch = 'I'
+                            if eng.txn_owner == cid {
+                                st_ch = 'T'
+                            }
+                            try PgWire.write_ready_for_query(inout out, st_ch)
+                        }
+                    }
+                    err(_) => {
+                        want_close = true
+                    }
+                }
+            }
+        }
+        let osl = try buf_slice(read out, 0, buf_len(read out)) else DbError.Oom
+        let rep = try bytes_from_slice(osl) else DbError.Oom
+        return ok(ClientStepOut { reply: rep, consumed: pos, started: started, want_close: want_close })
+    } close buf_free(take out)
+}
+
+fn db_worker(
+    eng_in: take DbEngine,
+    mail_c: Cown(DbMail),
+    stop_c: Cown(Bool)
+) -> Unit with Files {
+    with var eng = eng_in {
+        var running = true
+        while running {
+            let job = when (inout mail_c, read stop_c) {
+                if not mail_c.req.active {
+                    if stop_c {
+                        yield WorkerTake { stop: true, cid: 0, started: false, disconnect: false, rx_data: "" }
+                    }
+                    retry
+                }
+                if mail_c.rep.ready {
+                    retry
+                }
+                let r = mail_c.req
+                mail_c.req = empty_req()
+                yield WorkerTake { stop: false, cid: r.cid, started: r.started, disconnect: r.disconnect, rx_data: r.rx_data }
+            }
+            if job.stop {
+                running = false
+            } else if job.disconnect {
+                if eng.txn_owner == job.cid {
+                    Pager.rollback_txn(inout eng.pager)
+                    eng.txn_owner = 0
+                    eng.txn_failed = false
+                }
+                let next_owner = eng.txn_owner
+                when (inout mail_c) {
+                    mail_c.txn_owner = next_owner
+                    mail_c.rep = DbRep { ready: true, cid: job.cid, reply: "", consumed: 0, started: job.started, want_close: true }
+                }
+            } else {
+                var step = ClientStepOut { reply: "", consumed: 0, started: job.started, want_close: true }
+                match process_rx_bytes(inout eng, job.cid, read job.rx_data, job.started) {
+                    ok(s) => {
+                        step = s
+                    }
+                    err(_) => {
+                    }
+                }
+                let next_owner = eng.txn_owner
+                when (inout mail_c) {
+                    mail_c.txn_owner = next_owner
+                    mail_c.rep = DbRep { ready: true, cid: job.cid, reply: step.reply, consumed: step.consumed, started: step.started, want_close: step.want_close }
+                }
+            }
+        }
+    } close close_engine(take eng)
+}
+
+fn send_all_bytes(stream: read TcpStream, data: read Bytes) -> Result(Unit, DbError) with Net {
+    let total = bytes_len(read data)
+    if total == 0 {
+        return ok(())
+    }
+    let sl = try bytes_slice(read data, 0, total) else DbError.Oom
+    var off = 0
+    while off < total {
+        let end = total
+        if off < 0 or off > end or end > slice_len(sl) {
+            return err(DbError.Io(1))
+        }
+        with var chunk = try buf_new(end -% off) else DbError.Oom {
+            try buf_append_slice(inout chunk, sl[off .. end]) else DbError.Oom
+            let sent = try map_err(tcp_send_buf(read stream, read chunk), |ec| => DbError.Io(ec))
+            if sent <= 0 {
+                return err(DbError.Io(2))
+            }
+            off = off +% sent
+        } close buf_free(take chunk)
+    }
+    return ok(())
+}
+
+fn submit_and_wait(
+    mail_c: Cown(DbMail),
+    stop_c: Cown(Bool),
+    cid: Int,
+    started: Bool,
+    disconnect: Bool,
+    rx_bytes: read Bytes
+) -> ClientStepOut {
+    let sent = when (inout mail_c, read stop_c) {
+        if stop_c {
+            yield false
+        }
+        if mail_c.req.active {
+            retry
+        }
+        if not disconnect and mail_c.txn_owner != 0 and mail_c.txn_owner != cid {
+            retry
+        }
+        var cp = ""
+        match bytes_clone(read rx_bytes) {
+            ok(b) => {
+                cp = b
+            }
+            err(_) => {
+            }
+        }
+        mail_c.req = DbReq { active: true, cid: cid, started: started, disconnect: disconnect, rx_data: cp }
+        yield true
+    }
+    if not sent {
+        return ClientStepOut { reply: "", consumed: 0, started: started, want_close: true }
+    }
+    return when (inout mail_c, read stop_c) {
+        if not (mail_c.rep.ready and mail_c.rep.cid == cid) {
+            if stop_c {
+                yield ClientStepOut { reply: "", consumed: 0, started: started, want_close: true }
+            }
+            retry
+        }
+        let r = mail_c.rep
+        mail_c.rep = empty_rep()
+        yield ClientStepOut { reply: r.reply, consumed: r.consumed, started: r.started, want_close: r.want_close }
+    }
+}
+
+fn handle_client(
+    stream_in: take TcpStream,
+    mail_c: Cown(DbMail),
+    stop_c: Cown(Bool)
+) -> Unit with Net {
+    with stream = stream_in {
+        let cid = when (inout mail_c) {
+            let id = mail_c.next_cid
+            mail_c.next_cid = id +% 1
+            yield id
+        }
+        _ = tcp_set_timeout(read stream, 500)
+        var started = false
+        var done = false
+        match buf_new(4096) {
+            ok(rx_init) => {
+                var rx = rx_init
+                defer buf_free(take rx)
+                while not done {
+                    let stopped = when (read stop_c) {
+                        yield stop_c
+                    }
+                    if stopped {
+                        break
+                    }
+                    match tcp_recv_buf(read stream, inout rx, 16384) {
+                        ok(got) => {
+                            if got == 0 {
+                                done = true
+                            } else {
+                                let n = buf_len(read rx)
+                                match buf_slice(read rx, 0, n) {
+                                    ok(rsl) => {
+                                        match bytes_from_slice(rsl) {
+                                            ok(rbytes) => {
+                                                let step = submit_and_wait(mail_c, stop_c, cid, started, false, read rbytes)
+                                                started = step.started
+                                                if step.consumed > 0 {
+                                                    if not is_ok(buf_consume_front(inout rx, step.consumed)) {
+                                                        done = true
+                                                    }
+                                                }
+                                                if bytes_len(read step.reply) > 0 {
+                                                    if not is_ok(send_all_bytes(read stream, read step.reply)) {
+                                                        done = true
+                                                    }
+                                                }
+                                                if step.want_close {
+                                                    done = true
+                                                }
+                                            }
+                                            err(_) => {
+                                                done = true
+                                            }
+                                        }
+                                    }
+                                    err(_) => {
+                                        done = true
+                                    }
+                                }
+                            }
+                        }
+                        err(ec) => {
+                            if ec != 12 {
+                                done = true
+                            }
+                        }
+                    }
+                }
+            }
+            err(_) => {
+            }
+        }
+        _ = submit_and_wait(mail_c, stop_c, cid, started, true, "")
+    } close tcp_close_stream(take stream)
+}
+
+fn log_listening(host: read Bytes, bound: Int, db_path: read Bytes) -> Unit with Stdio {
+    match buf_new(128) {
+        ok(b_init) => {
+            var msg = b_init
+            defer buf_free(take msg)
+            _ = buf_append_bytes(inout msg, "raindb listening on ")
+            _ = buf_append_bytes(inout msg, read host)
+            _ = buf_push_byte(inout msg, ':')
+            _ = buf_append_int(inout msg, bound)
+            _ = buf_append_bytes(inout msg, " (db=")
+            _ = buf_append_bytes(inout msg, read db_path)
+            _ = buf_push_byte(inout msg, ')')
+            match buf_slice(read msg, 0, buf_len(read msg)) {
+                ok(msl) => {
+                    match bytes_from_slice(msl) {
+                        ok(mb) => {
+                            _ = stdio_write(read mb)
+                        }
+                        err(_) => {
+                        }
+                    }
+                }
+                err(_) => {
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+}
+
+pub fn serve(
+    host: read Bytes,
+    port: Int,
+    db_path: read Bytes,
+    cfg: DbConfig
+) -> Result(Int, DbError) with Net, Files, Signal, Stdio {
+    _ = signal_listen(2)
+    _ = signal_listen(15)
+    let eng = try open_engine(read db_path, cfg)
+    with cown mail_c = (DbMail { req: empty_req(), rep: empty_rep(), txn_owner: 0, next_cid: 1 }) {
+        with cown stop_c = false {
+            match tcp_listen_addr(read host, port) {
+                ok(lst_in) => {
+                    with lst = lst_in {
+                        let bound = tcp_local_port(read lst)
+                        log_listening(read host, bound, read db_path)
+                        scope {
+                            spawn [take eng, mail_c, stop_c] {
+                                db_worker(take eng, mail_c, stop_c)
+                            }
+                            var running = true
+                            while running {
+                                let sig = signal_poll()
+                                if sig != 0 {
+                                    when (inout stop_c) {
+                                        stop_c = true
+                                    }
+                                    running = false
+                                } else {
+                                    match tcp_accept_for(read lst, 100) {
+                                        ok(stream) => {
+                                            spawn [take stream, mail_c, stop_c] {
+                                                handle_client(take stream, mail_c, stop_c)
+                                            }
+                                        }
+                                        err(ec) => {
+                                            if ec != 12 {
+                                                let sig2 = signal_poll()
+                                                if sig2 != 0 {
+                                                    when (inout stop_c) {
+                                                        stop_c = true
+                                                    }
+                                                    running = false
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } close tcp_close_listener(take lst)
+                }
+                err(ec) => {
+                    close_engine(take eng)
+                    return err(DbError.Io(ec))
+                }
+            }
+        }
+    }
+    return ok(0)
+}

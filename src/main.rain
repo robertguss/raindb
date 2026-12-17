@@ -1,0 +1,112 @@
+module Main
+
+import std.Str
+import Types
+import Server
+
+fn main_inner() -> Int with Net, Files, Signal, Stdio, Env {
+    var host = "127.0.0.1"
+    var port = 5432
+    var db_path = "raindb.db"
+    var cp_frames = 128
+    let argc = args_count()
+    var i = 1
+    while i < argc {
+        match args_get(i) {
+            ok(arg) => {
+                if bytes_eq(read arg, "--host") and i +% 1 < argc {
+                    match args_get(i +% 1) {
+                        ok(v) => {
+                            host = v
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i = i +% 2
+                } else if bytes_eq(read arg, "--port") and i +% 1 < argc {
+                    match args_get(i +% 1) {
+                        ok(v) => {
+                            match bytes_slice(read v, 0, bytes_len(read v)) {
+                                ok(vsl) => {
+                                    match slice_parse_int(vsl) {
+                                        ok(p) => {
+                                            port = p
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i = i +% 2
+                } else if bytes_eq(read arg, "--db") and i +% 1 < argc {
+                    match args_get(i +% 1) {
+                        ok(v) => {
+                            db_path = v
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i = i +% 2
+                } else if bytes_eq(read arg, "--checkpoint-frames") and i +% 1 < argc {
+                    match args_get(i +% 1) {
+                        ok(v) => {
+                            match bytes_slice(read v, 0, bytes_len(read v)) {
+                                ok(vsl) => {
+                                    match slice_parse_int(vsl) {
+                                        ok(c) => {
+                                            if c > 0 {
+                                                cp_frames = c
+                                            }
+                                        }
+                                        err(_) => {
+                                        }
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                        }
+                        err(_) => {
+                        }
+                    }
+                    i = i +% 2
+                } else {
+                    i = i +% 1
+                }
+            }
+            err(_) => {
+                i = i +% 1
+            }
+        }
+    }
+    let cfg = DbConfig { checkpoint_frames: cp_frames, max_leaf_cells: 0 }
+    match Server.serve(read host, port, read db_path, cfg) {
+        ok(code) => {
+            return code
+        }
+        err(_) => {
+            _ = stdio_write_err("raindb: failed to start server")
+            return 1
+        }
+    }
+}
+
+fn main() -> Int {
+    handle Net with Evented {
+        handle Files with OsFiles {
+            handle Signal with OsSignal {
+                handle Stdio with OsStdio {
+                    handle Env with OsEnv {
+                        return main_inner()
+                    }
+                }
+            }
+        }
+    }
+}
