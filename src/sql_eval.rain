@@ -1892,71 +1892,72 @@ fn exec_insert_inner(
             }
             let total_exprs = list_len(read insert_roots)
             var inserted = 0
-            with var empty_quals = try list_new(Bytes, 1) else DbError.Oom {
-                with var empty_row = try list_new(SqlVal, 1) else DbError.Oom {
-                    var off = 0
-                    while off < total_exprs {
-                        with var row = try list_new(SqlVal, col_n) else DbError.Oom {
-                            var ci = 0
-                            while ci < col_n {
-                                _ = try list_push(inout row, Types.val_null()) else DbError.Oom
-                                ci = ci +% 1
-                            }
-                            var vi = 0
-                            while vi < m.insert_width {
-                                let eid = try list_get(read insert_roots, off +% vi) else DbError.Oom
-                                let raw_v = try eval_expr(read exprs, eid, read cols, read empty_quals, read empty_row, read params, 0)
-                                let tidx = try list_get(read col_map, vi) else DbError.Oom
-                                let cd = try list_get(read cols, tidx) else DbError.Oom
-                                let cv = try coerce_val(read raw_v, cd.col_type, cd.not_null)
-                                try list_set(inout row, tidx, cv) else DbError.Oom
-                                vi = vi +% 1
-                            }
-                            var c2 = 0
-                            while c2 < col_n {
-                                let cd = try list_get(read cols, c2) else DbError.Oom
-                                let rv = try list_get(read row, c2) else DbError.Oom
-                                if cd.not_null and rv.tag == VAL_NULL {
-                                    return err(DbError.Constraint)
+            with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
+                try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
+                let in_n = list_len(read idxs)
+                with var empty_quals = try list_new(Bytes, 1) else DbError.Oom {
+                    with var empty_row = try list_new(SqlVal, 1) else DbError.Oom {
+                        var off = 0
+                        while off < total_exprs {
+                            with var row = try list_new(SqlVal, col_n) else DbError.Oom {
+                                var ci = 0
+                                while ci < col_n {
+                                    _ = try list_push(inout row, Types.val_null()) else DbError.Oom
+                                    ci = ci +% 1
                                 }
-                                c2 = c2 +% 1
-                            }
-                            var row_key = tm.next_rowid
-                            var reject_dup = false
-                            if tm.pk_col >= 0 {
-                                let pkv = try list_get(read row, tm.pk_col) else DbError.Constraint
-                                if pkv.tag != VAL_INT {
-                                    return err(DbError.Constraint)
+                                var vi = 0
+                                while vi < m.insert_width {
+                                    let eid = try list_get(read insert_roots, off +% vi) else DbError.Oom
+                                    let raw_v = try eval_expr(read exprs, eid, read cols, read empty_quals, read empty_row, read params, 0)
+                                    let tidx = try list_get(read col_map, vi) else DbError.Oom
+                                    let cd = try list_get(read cols, tidx) else DbError.Oom
+                                    let cv = try coerce_val(read raw_v, cd.col_type, cd.not_null)
+                                    try list_set(inout row, tidx, cv) else DbError.Oom
+                                    vi = vi +% 1
                                 }
-                                row_key = pkv.i
-                                reject_dup = true
-                                if row_key >= tm.next_rowid {
-                                    tm.next_rowid = row_key +% 1
+                                var c2 = 0
+                                while c2 < col_n {
+                                    let cd = try list_get(read cols, c2) else DbError.Oom
+                                    let rv = try list_get(read row, c2) else DbError.Oom
+                                    if cd.not_null and rv.tag == VAL_NULL {
+                                        return err(DbError.Constraint)
+                                    }
+                                    c2 = c2 +% 1
                                 }
-                            } else {
-                                tm.next_rowid = tm.next_rowid +% 1
-                            }
-                            let enc = try BTree.encode_row(read row)
-                            tm.root_page = try BTree.put_key(inout p, tm.root_page, row_key, read enc, reject_dup)
-                            with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
-                                try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
-                                let in_n = list_len(read idxs)
+                                var row_key = tm.next_rowid
+                                var reject_dup = false
+                                if tm.pk_col >= 0 {
+                                    let pkv = try list_get(read row, tm.pk_col) else DbError.Constraint
+                                    if pkv.tag != VAL_INT {
+                                        return err(DbError.Constraint)
+                                    }
+                                    row_key = pkv.i
+                                    reject_dup = true
+                                    if row_key >= tm.next_rowid {
+                                        tm.next_rowid = row_key +% 1
+                                    }
+                                } else {
+                                    tm.next_rowid = tm.next_rowid +% 1
+                                }
+                                let enc = try BTree.encode_row(read row)
+                                tm.root_page = try BTree.put_key(inout p, tm.root_page, row_key, read enc, reject_dup)
                                 var ii = 0
                                 while ii < in_n {
                                     var im = try list_get(read idxs, ii) else DbError.Oom
                                     if im.col_idx >= 0 and im.col_idx < list_len(read row) {
                                         let iv = try list_get(read row, im.col_idx) else DbError.Corrupt
                                         try SecIndex.insert_entry(inout p, read tm, inout im, read iv, row_key)
+                                        try list_set(inout idxs, ii, im) else DbError.Oom
                                     }
                                     ii = ii +% 1
                                 }
-                            } close list_free(take idxs)
-                            inserted = inserted +% 1
-                        } close list_free(take row)
-                        off = off +% m.insert_width
-                    }
-                } close list_free(take empty_row)
-            } close list_free(take empty_quals)
+                                inserted = inserted +% 1
+                            } close list_free(take row)
+                            off = off +% m.insert_width
+                        }
+                    } close list_free(take empty_row)
+                } close list_free(take empty_quals)
+            } close list_free(take idxs)
             try Catalog.update_table_meta(inout p, read tm)
             qr.cmd_tag = try make_tag_count(str_slice("INSERT 0 "), inserted)
         } close list_free(take col_map)
@@ -1994,46 +1995,46 @@ fn exec_update_inner(
                 _ = try fetch_candidate_rows(inout p, read tm, read cols, read exprs, m.where_root, read params, inout cands)
                 var updated = 0
                 let cn = list_len(read cands)
-                with var empty_quals = try list_new(Bytes, 1) else DbError.Oom {
-                    with var row = try list_new(SqlVal, 8) else DbError.Oom {
-                        var i = 0
-                        while i < cn {
-                            let kv = try list_get(read cands, i) else DbError.Oom
-                            try BTree.decode_row(read kv.val, inout row)
-                            if try eval_where_true(read exprs, m.where_root, read cols, read empty_quals, read row, read params) {
-                                var new_key = kv.key
-                                var k_changed = false
-                                with var new_row = try list_new(SqlVal, list_len(read row)) else DbError.Oom {
-                                    var rci = 0
-                                    while rci < list_len(read row) {
-                                        let ov = try list_get(read row, rci) else DbError.Oom
-                                        _ = try list_push(inout new_row, ov) else DbError.Oom
-                                        rci = rci +% 1
-                                    }
-                                    var uj = 0
-                                    while uj < un {
-                                        let tidx = try list_get(read target_cols, uj) else DbError.Oom
-                                        let eid = try list_get(read update_roots, uj) else DbError.Oom
-                                        let ev = try eval_expr(read exprs, eid, read cols, read empty_quals, read row, read params, 0)
-                                        let cd = try list_get(read cols, tidx) else DbError.Oom
-                                        let cv = try coerce_val(read ev, cd.col_type, cd.not_null)
-                                        if tidx == tm.pk_col and cv.tag == VAL_INT and cv.i != kv.key {
-                                            new_key = cv.i
-                                            k_changed = true
+                with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
+                    try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
+                    let in_n = list_len(read idxs)
+                    with var empty_quals = try list_new(Bytes, 1) else DbError.Oom {
+                        with var row = try list_new(SqlVal, 8) else DbError.Oom {
+                            var i = 0
+                            while i < cn {
+                                let kv = try list_get(read cands, i) else DbError.Oom
+                                try BTree.decode_row(read kv.val, inout row)
+                                if try eval_where_true(read exprs, m.where_root, read cols, read empty_quals, read row, read params) {
+                                    var new_key = kv.key
+                                    var k_changed = false
+                                    with var new_row = try list_new(SqlVal, list_len(read row)) else DbError.Oom {
+                                        var rci = 0
+                                        while rci < list_len(read row) {
+                                            let ov = try list_get(read row, rci) else DbError.Oom
+                                            _ = try list_push(inout new_row, ov) else DbError.Oom
+                                            rci = rci +% 1
                                         }
-                                        try list_set(inout new_row, tidx, cv) else DbError.Oom
-                                        uj = uj +% 1
-                                    }
-                                    let enc = try BTree.encode_row(read new_row)
-                                    if k_changed {
-                                        _ = try BTree.delete_key(inout p, tm.root_page, kv.key)
-                                        tm.root_page = try BTree.put_key(inout p, tm.root_page, new_key, read enc, true)
-                                    } else {
-                                        tm.root_page = try BTree.put_key(inout p, tm.root_page, kv.key, read enc, false)
-                                    }
-                                    with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
-                                        try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
-                                        let in_n = list_len(read idxs)
+                                        var uj = 0
+                                        while uj < un {
+                                            let tidx = try list_get(read target_cols, uj) else DbError.Oom
+                                            let eid = try list_get(read update_roots, uj) else DbError.Oom
+                                            let ev = try eval_expr(read exprs, eid, read cols, read empty_quals, read row, read params, 0)
+                                            let cd = try list_get(read cols, tidx) else DbError.Oom
+                                            let cv = try coerce_val(read ev, cd.col_type, cd.not_null)
+                                            if tidx == tm.pk_col and cv.tag == VAL_INT and cv.i != kv.key {
+                                                new_key = cv.i
+                                                k_changed = true
+                                            }
+                                            try list_set(inout new_row, tidx, cv) else DbError.Oom
+                                            uj = uj +% 1
+                                        }
+                                        let enc = try BTree.encode_row(read new_row)
+                                        if k_changed {
+                                            _ = try BTree.delete_key(inout p, tm.root_page, kv.key)
+                                            tm.root_page = try BTree.put_key(inout p, tm.root_page, new_key, read enc, true)
+                                        } else {
+                                            tm.root_page = try BTree.put_key(inout p, tm.root_page, kv.key, read enc, false)
+                                        }
                                         var ii = 0
                                         while ii < in_n {
                                             var im = try list_get(read idxs, ii) else DbError.Oom
@@ -2043,18 +2044,19 @@ fn exec_update_inner(
                                                 if k_changed or Types.val_cmp(read old_v, read new_v) != 0 {
                                                     try SecIndex.delete_entry(inout p, inout im, read old_v, kv.key)
                                                     try SecIndex.insert_entry(inout p, read tm, inout im, read new_v, new_key)
+                                                    try list_set(inout idxs, ii, im) else DbError.Oom
                                                 }
                                             }
                                             ii = ii +% 1
                                         }
-                                    } close list_free(take idxs)
-                                    updated = updated +% 1
-                                } close list_free(take new_row)
+                                        updated = updated +% 1
+                                    } close list_free(take new_row)
+                                }
+                                i = i +% 1
                             }
-                            i = i +% 1
-                        }
-                    } close list_free(take row)
-                } close list_free(take empty_quals)
+                        } close list_free(take row)
+                    } close list_free(take empty_quals)
+                } close list_free(take idxs)
                 try Catalog.update_table_meta(inout p, read tm)
                 qr.cmd_tag = try make_tag_count(str_slice("UPDATE "), updated)
             } close list_free(take cands)
@@ -2078,34 +2080,35 @@ fn exec_delete_inner(
             _ = try fetch_candidate_rows(inout p, read tm, read cols, read exprs, m.where_root, read params, inout cands)
             var deleted = 0
             let cn = list_len(read cands)
-            with var empty_quals = try list_new(Bytes, 1) else DbError.Oom {
-                with var row = try list_new(SqlVal, 8) else DbError.Oom {
-                    var i = 0
-                    while i < cn {
-                        let kv = try list_get(read cands, i) else DbError.Oom
-                        try BTree.decode_row(read kv.val, inout row)
-                        if try eval_where_true(read exprs, m.where_root, read cols, read empty_quals, read row, read params) {
-                            if try BTree.delete_key(inout p, tm.root_page, kv.key) {
-                                with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
-                                    try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
-                                    let in_n = list_len(read idxs)
+            with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
+                try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
+                let in_n = list_len(read idxs)
+                with var empty_quals = try list_new(Bytes, 1) else DbError.Oom {
+                    with var row = try list_new(SqlVal, 8) else DbError.Oom {
+                        var i = 0
+                        while i < cn {
+                            let kv = try list_get(read cands, i) else DbError.Oom
+                            try BTree.decode_row(read kv.val, inout row)
+                            if try eval_where_true(read exprs, m.where_root, read cols, read empty_quals, read row, read params) {
+                                if try BTree.delete_key(inout p, tm.root_page, kv.key) {
                                     var ii = 0
                                     while ii < in_n {
                                         var im = try list_get(read idxs, ii) else DbError.Oom
                                         if im.col_idx >= 0 and im.col_idx < list_len(read row) {
                                             let ov = try list_get(read row, im.col_idx) else DbError.Corrupt
                                             try SecIndex.delete_entry(inout p, inout im, read ov, kv.key)
+                                            try list_set(inout idxs, ii, im) else DbError.Oom
                                         }
                                         ii = ii +% 1
                                     }
-                                } close list_free(take idxs)
-                                deleted = deleted +% 1
+                                    deleted = deleted +% 1
+                                }
                             }
+                            i = i +% 1
                         }
-                        i = i +% 1
-                    }
-                } close list_free(take row)
-            } close list_free(take empty_quals)
+                    } close list_free(take row)
+                } close list_free(take empty_quals)
+            } close list_free(take idxs)
             qr.cmd_tag = try make_tag_count(str_slice("DELETE "), deleted)
         } close list_free(take cands)
     } close list_free(take cols)

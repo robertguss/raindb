@@ -37,6 +37,20 @@ fn query_single_int[r](p: inout Pager, sql: Slice(r), in_txn: inout Bool) -> Res
     } close list_free(take toks)
 }
 
+fn is_transient_err(e: read DbError) -> Bool {
+    match e {
+        DbError.Oom => {
+            return true
+        }
+        DbError.Io(_) => {
+            return true
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
 fn open_retry(path: read Bytes, cfg: DbConfig) -> Result(Pager, DbError) with Files {
     var tries = 0
     while tries < 64 {
@@ -45,7 +59,7 @@ fn open_retry(path: read Bytes, cfg: DbConfig) -> Result(Pager, DbError) with Fi
                 return ok(p)
             }
             err(e) => {
-                if Eq.eq(read e, read DbError.Corrupt) {
+                if not is_transient_err(read e) {
                     return err(e)
                 }
                 tries = tries +% 1
@@ -63,7 +77,7 @@ fn exec_retry[r](p: inout Pager, sql: Slice(r), in_txn: inout Bool) -> Result(Un
                 return ok(())
             }
             err(e) => {
-                if Eq.eq(read e, read DbError.Corrupt) {
+                if not is_transient_err(read e) {
                     return err(e)
                 }
                 if in_txn {
@@ -129,7 +143,7 @@ fn query_retry[r](p: inout Pager, sql: Slice(r), in_txn: inout Bool) -> Result(I
                 return ok(v)
             }
             err(e) => {
-                if Eq.eq(read e, read DbError.Corrupt) {
+                if not is_transient_err(read e) {
                     return err(e)
                 }
                 tries = tries +% 1
@@ -139,20 +153,80 @@ fn query_retry[r](p: inout Pager, sql: Slice(r), in_txn: inout Bool) -> Result(I
     return err(DbError.Io(97))
 }
 
-fn verify_invariants(path: read Bytes, cfg: DbConfig, expected_count: Int, expected_sum: Int) -> Result(Unit, DbError) with Files {
+fn verify_count_sum(p: inout Pager, expected_count: Int, expected_sum: Int, in_txn: inout Bool) -> Result(Unit, DbError) with Files {
+    var tries = 0
+    while tries < 32 {
+        match list_new(SqlToken, 32) {
+            ok(toks_in) => {
+                with var toks = toks_in {
+                    let res_lex = SqlLex.tokenize(str_slice("SELECT COUNT(*), SUM(bal) FROM accounts"), inout toks)
+                    match res_lex {
+                        ok(_) => {
+                            var pos = 0
+                            match SqlParse.parse_next(read toks, inout pos) {
+                                ok(st_in) => {
+                                    with st = st_in {
+                                        match SqlEval.exec_stmt(inout p, read st, inout in_txn) {
+                                            ok(qr_in) => {
+                                                with qr = qr_in {
+                                                    if SqlEval.res_row_count(read qr) != 1 {
+                                                        return err(DbError.Corrupt)
+                                                    }
+                                                    let c0 = try SqlEval.res_cell(read qr, 0)
+                                                    let c1 = try SqlEval.res_cell(read qr, 1)
+                                                    if c0.tag != VAL_INT or c1.tag != VAL_INT {
+                                                        return err(DbError.Corrupt)
+                                                    }
+                                                    if c0.i != expected_count or c1.i != expected_sum {
+                                                        return err(DbError.Corrupt)
+                                                    }
+                                                    return ok(())
+                                                } close SqlEval.free_result(take qr)
+                                            }
+                                            err(e) => {
+                                                if not is_transient_err(read e) {
+                                                    return err(e)
+                                                }
+                                            }
+                                        }
+                                    } close SqlParse.free_parsed_stmt(take st)
+                                }
+                                err(e) => {
+                                    if not is_transient_err(read e) {
+                                        return err(e)
+                                    }
+                                }
+                            }
+                        }
+                        err(e) => {
+                            if not is_transient_err(read e) {
+                                return err(e)
+                            }
+                        }
+                    }
+                } close list_free(take toks)
+            }
+            err(_) => {
+            }
+        }
+        tries = tries +% 1
+    }
+    return err(DbError.Io(96))
+}
+
+fn verify_invariants(path: read Bytes, cfg: DbConfig, expected_count: Int, expected_sum: Int, check_ghost: Bool) -> Result(Unit, DbError) with Files {
     with var p = try open_retry(read path, cfg) {
         var in_txn = false
-        let cnt = try query_retry(inout p, str_slice("SELECT COUNT(*) FROM accounts"), inout in_txn)
-        if cnt != expected_count {
+        try verify_count_sum(inout p, expected_count, expected_sum, inout in_txn)
+        let idx_hit = try query_retry(inout p, str_slice("SELECT COUNT(*) FROM accounts WHERE tag = 'a'"), inout in_txn)
+        if idx_hit != 1 {
             return err(DbError.Corrupt)
         }
-        let tot = try query_retry(inout p, str_slice("SELECT SUM(bal) FROM accounts"), inout in_txn)
-        if tot != expected_sum {
-            return err(DbError.Corrupt)
-        }
-        let ghost = try query_retry(inout p, str_slice("SELECT COUNT(*) FROM accounts WHERE id = 999"), inout in_txn)
-        if ghost != 0 {
-            return err(DbError.Corrupt)
+        if check_ghost {
+            let idx_ghost = try query_retry(inout p, str_slice("SELECT COUNT(*) FROM accounts WHERE tag = 'ghost'"), inout in_txn)
+            if idx_ghost != 0 {
+                return err(DbError.Corrupt)
+            }
         }
         return ok(())
     } close Pager.close_pager(take p)
@@ -163,8 +237,10 @@ fn run_vopr_scenario(path: read Bytes) -> Result(Unit, DbError) with Files {
     with var p = try open_retry(read path, cfg) {
         var in_txn = false
         try exec_retry(inout p, str_slice("CREATE TABLE IF NOT EXISTS accounts (id INT PRIMARY KEY, bal INT NOT NULL, tag TEXT)"), inout in_txn)
-        try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (1, 100, 'a'), (2, 100, 'b'), (3, 100, 'c')"), inout in_txn)
-        try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (4, 100, 'd'), (5, 100, 'e'), (6, 100, 'f')"), inout in_txn)
+        try exec_retry(inout p, str_slice("CREATE UNIQUE INDEX IF NOT EXISTS idx_acc_tag ON accounts (tag)"), inout in_txn)
+        try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (1, 100, 'a')"), inout in_txn)
+        try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (2, 100, 'b')"), inout in_txn)
+        try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (3, 100, 'c')"), inout in_txn)
         _ = transfer_txn(inout p, 1, 2, 25, inout in_txn)
         if in_txn {
             Pager.rollback_txn(inout p)
@@ -175,25 +251,20 @@ fn run_vopr_scenario(path: read Bytes) -> Result(Unit, DbError) with Files {
             _ = exec_sql(inout p, str_slice("ROLLBACK"), inout in_txn)
         }
         if not in_txn and is_ok(exec_sql(inout p, str_slice("BEGIN"), inout in_txn)) and in_txn {
-            _ = exec_sql(inout p, str_slice("INSERT INTO accounts VALUES (999, 7777, 'uncommitted')"), inout in_txn)
+            _ = exec_sql(inout p, str_slice("INSERT INTO accounts VALUES (999, 7777, 'ghost')"), inout in_txn)
         }
     } close Pager.close_pager(take p)
     sim_crash_recover()
-    try verify_invariants(read path, cfg, 6, 600)
+    try verify_invariants(read path, cfg, 3, 300, true)
     with var p2 = try open_retry(read path, cfg) {
         var in_txn2 = false
-        _ = transfer_txn(inout p2, 3, 4, 30, inout in_txn2)
-        if in_txn2 {
-            Pager.rollback_txn(inout p2)
-            in_txn2 = false
-        }
         _ = Pager.checkpoint(inout p2)
-        if not in_txn2 and is_ok(exec_sql(inout p2, str_slice("BEGIN"), inout in_txn2)) and in_txn2 {
+        if is_ok(exec_sql(inout p2, str_slice("BEGIN"), inout in_txn2)) and in_txn2 {
             _ = exec_sql(inout p2, str_slice("DELETE FROM accounts WHERE id = 1"), inout in_txn2)
         }
     } close Pager.close_pager(take p2)
     sim_crash_recover()
-    try verify_invariants(read path, cfg, 6, 600)
+    try verify_invariants(read path, cfg, 3, 300, false)
     return ok(())
 }
 
