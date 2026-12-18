@@ -2329,6 +2329,89 @@ fn exec_mutating(
     }
 }
 
+fn copy_all_into_compacted(src: inout Pager, dst: inout Pager) -> Result(Unit, DbError) with Files {
+    Pager.begin_txn(inout dst)
+    with var tbls = try list_new(TableMeta, 16) else DbError.Oom {
+        try Catalog.list_tables(inout src, inout tbls)
+        let tn = list_len(read tbls)
+        var ti = 0
+        while ti < tn {
+            let stm = try list_get(read tbls, ti) else DbError.Oom
+            with var cols = try list_new(ColDef, 8) else DbError.Oom {
+                try Catalog.decode_cols(read stm, inout cols)
+                var dtm = try Catalog.create_table(inout dst, read stm.name, read cols, false)
+                dtm.next_rowid = stm.next_rowid
+                with var kvs = try list_new(KvEntry, 32) else DbError.Oom {
+                    try BTree.scan_all(inout src, stm.root_page, inout kvs)
+                    let kn = list_len(read kvs)
+                    var ki = 0
+                    while ki < kn {
+                        let kv = try list_get(read kvs, ki) else DbError.Oom
+                        dtm.root_page = try BTree.put_key(inout dst, dtm.root_page, kv.key, read kv.val, true)
+                        ki = ki +% 1
+                    }
+                } close list_free(take kvs)
+                try Catalog.update_table_meta(inout dst, read dtm)
+                with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
+                    try Catalog.list_table_indexes(inout src, stm.table_id, inout idxs)
+                    let in_n = list_len(read idxs)
+                    var ii = 0
+                    while ii < in_n {
+                        let sim = try list_get(read idxs, ii) else DbError.Oom
+                        var dim = try Catalog.create_index(inout dst, read sim.name, dtm.table_id, sim.col_idx, sim.is_unique, false)
+                        try SecIndex.backfill_index(inout dst, read dtm, inout dim)
+                        ii = ii +% 1
+                    }
+                } close list_free(take idxs)
+            } close list_free(take cols)
+            ti = ti +% 1
+        }
+    } close list_free(take tbls)
+    try Pager.commit_txn(inout dst)
+    try Pager.checkpoint(inout dst)
+    return ok(())
+}
+
+fn exec_vacuum(p: inout Pager, in_explicit_txn: Bool, qr: inout QueryResult) -> Result(Unit, DbError) with Files {
+    if in_explicit_txn or Pager.has_active_snaps(read p) {
+        return err(DbError.Constraint)
+    }
+    try Pager.checkpoint(inout p)
+    let base_path = try Pager.get_db_path(read p)
+    var tmp_db = try bytes_clone(read base_path) else DbError.Oom
+    try bytes_append(inout tmp_db, ".vacuum") else DbError.Oom
+    var tmp_wal = try bytes_clone(read tmp_db) else DbError.Oom
+    try bytes_append(inout tmp_wal, ".wal") else DbError.Oom
+    _ = file_remove(read tmp_db)
+    _ = file_remove(read tmp_wal)
+    var copy_res: Result(Unit, DbError) = ok(())
+    match Pager.open_pager(read tmp_db, Pager.get_cfg(read p)) {
+        ok(tp_in) => {
+            with var tp = tp_in {
+                copy_res = copy_all_into_compacted(inout p, inout tp)
+            } close Pager.close_pager(take tp)
+        }
+        err(e) => {
+            copy_res = err(e)
+        }
+    }
+    match copy_res {
+        ok(_) => {
+            let rres = Pager.replace_from_compacted(inout p, read tmp_db)
+            _ = file_remove(read tmp_db)
+            _ = file_remove(read tmp_wal)
+            try rres
+            qr.cmd_tag = "VACUUM"
+            return ok(())
+        }
+        err(e) => {
+            _ = file_remove(read tmp_db)
+            _ = file_remove(read tmp_wal)
+            return err(e)
+        }
+    }
+}
+
 fn exec_stmt_into(
     p: inout Pager,
     st: read ParsedStmt,
@@ -2400,6 +2483,9 @@ fn exec_stmt_into(
     }
     if m.kind == STMT_SHOW_INDEXES {
         return exec_show_indexes(inout p, inout qr)
+    }
+    if m.kind == STMT_VACUUM {
+        return exec_vacuum(inout p, in_explicit_txn, inout qr)
     }
     if m.kind == STMT_SELECT {
         with var names = try list_new(Bytes, 8) else DbError.Oom {

@@ -247,7 +247,7 @@ fn is_mutating_kind(kind: Int) -> Bool {
     if kind == STMT_INSERT or kind == STMT_UPDATE or kind == STMT_DELETE {
         return true
     }
-    if kind == STMT_CREATE_INDEX or kind == STMT_DROP_INDEX {
+    if kind == STMT_CREATE_INDEX or kind == STMT_DROP_INDEX or kind == STMT_VACUUM {
         return true
     }
     return false
@@ -342,6 +342,11 @@ fn exec_mvcc_stmt(
     if eng.writer_cid != 0 and eng.writer_cid != cid {
         need_wait = true
         return ok(())
+    }
+    if meta.kind == STMT_VACUUM {
+        if map_flag(read eng.client_in_txn, cid) or Pager.has_active_snaps(read eng.pager) {
+            return err(DbError.Constraint)
+        }
     }
     if map_flag(read eng.client_in_txn, cid) and eng.writer_cid != cid {
         let sseq = Pager.get_snap_seq(read eng.pager, cid)

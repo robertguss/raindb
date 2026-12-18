@@ -1146,6 +1146,82 @@ pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
     return ok(())
 }
 
+pub fn replace_from_compacted(p: inout Pager, tmp_db_path: read Bytes) -> Result(Unit, DbError) with Files {
+    if p.in_txn or list_len(read p.snaps) > 0 {
+        return err(DbError.Constraint)
+    }
+    let new_salt = p.wal_salt +% 1
+    with tf = try map_err(file_open(read tmp_db_path, 0), |ec| => DbError.Io(ec)) {
+        let tsz = try map_err(file_size(read tf), |ec| => DbError.Io(ec))
+        let rem_p = try rem_checked(tsz, PAGE_SIZE) else DbError.Corrupt
+        if tsz < PAGE_SIZE or rem_p != 0 {
+            return err(DbError.Corrupt)
+        }
+        let npages = try div_checked(tsz, PAGE_SIZE) else DbError.Corrupt
+        with var rb = try buf_new(PAGE_SIZE) else DbError.Oom {
+            let g0 = try read_exact_fd(read tf, PAGE_SIZE, inout rb)
+            if g0 != PAGE_SIZE {
+                return err(DbError.Corrupt)
+            }
+            let r0sl = try buf_slice(read rb, 0, PAGE_SIZE) else DbError.Corrupt
+            let r0 = try bytes_from_slice(r0sl) else DbError.Oom
+            let hdr = try decode_db_header(read r0)
+            let p0 = try encode_db_header_page(hdr.page_count, hdr.catalog_root, hdr.next_table_id, new_salt)
+            with var pages = try list_new(Bytes, npages +% 1) else DbError.Oom {
+                _ = try list_push(inout pages, p0) else DbError.Oom
+                var pid = 1
+                while pid < npages {
+                    let got = try read_exact_fd(read tf, PAGE_SIZE, inout rb)
+                    if got != PAGE_SIZE {
+                        return err(DbError.Corrupt)
+                    }
+                    let psl = try buf_slice(read rb, 0, PAGE_SIZE) else DbError.Corrupt
+                    let pb = try bytes_from_slice(psl) else DbError.Oom
+                    _ = try list_push(inout pages, pb) else DbError.Oom
+                    pid = pid +% 1
+                }
+                with wf = try map_err(file_open(read p.db_path, 1), |ec| => DbError.Io(ec)) {
+                    with var wb = try buf_new(PAGE_SIZE) else DbError.Oom {
+                        var wi = 0
+                        while wi < npages {
+                            let pb = try list_get(read pages, wi) else DbError.Oom
+                            buf_clear(inout wb)
+                            try buf_append_bytes(inout wb, read pb) else DbError.Oom
+                            try write_all_fd(read wf, read wb)
+                            wi = wi +% 1
+                        }
+                        try map_err(file_sync_fd(read wf), |ec| => DbError.Io(ec))
+                    } close buf_free(take wb)
+                } close file_close(take wf)
+                let hcrc = try reset_wal_file(read p.wal_path, new_salt)
+                map_clear(inout p.committed)
+                map_clear(inout p.dirty)
+                map_clear(inout p.wal_dirty)
+                list_clear(inout p.hist_pages)
+                var ci = 0
+                while ci < npages {
+                    let pb = try list_get(read pages, ci) else DbError.Oom
+                    _ = map_put(inout p.committed, ci, read pb)
+                    ci = ci +% 1
+                }
+                p.committed_pages = hdr.page_count
+                p.staged_pages = hdr.page_count
+                p.committed_cat_root = hdr.catalog_root
+                p.staged_cat_root = hdr.catalog_root
+                p.committed_next_tid = hdr.next_table_id
+                p.staged_next_tid = hdr.next_table_id
+                p.wal_salt = new_salt
+                p.wal_end_off = wire_size(WalHeader)
+                p.wal_frames = 0
+                p.wal_last_crc = hcrc
+                p.wal_needs_reset = false
+                p.commit_seq = p.commit_seq +% 1
+            } close list_free(take pages)
+        } close buf_free(take rb)
+    } close file_close(take tf)
+    return ok(())
+}
+
 test "pager WAL commit, rollback, torn-tail discard, and checkpoint recovery" {
     handle Files with MockFiles {
         let path = "/test_pager.db"
