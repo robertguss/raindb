@@ -50,6 +50,19 @@ value struct WalIdxUndo {
     old_off: Int
 }
 
+pub struct SnapEntry {
+    cid: Int,
+    snap_seq: Int,
+    cat_root: Int,
+    page_count: Int
+}
+
+pub struct HistPage {
+    pid: Int,
+    max_seq: Int,
+    data: Bytes
+}
+
 pub linear struct Pager {
     db_path: Bytes,
     wal_path: Bytes,
@@ -57,6 +70,13 @@ pub linear struct Pager {
     committed: Map(Int, Bytes),
     dirty: Map(Int, Bytes),
     wal_dirty: Map(Int, Int),
+    snaps: List(SnapEntry),
+    hist_pages: List(HistPage),
+    commit_seq: Int,
+    view_mode: Int,
+    view_seq: Int,
+    view_cat_root: Int,
+    view_pages: Int,
     committed_pages: Int,
     staged_pages: Int,
     committed_cat_root: Int,
@@ -382,7 +402,30 @@ fn make_pager_struct(
         ok(dirty) => {
             match map_new(Int, Int, 16) {
                 ok(wd) => {
-                    return ok(Pager { db_path: db_path, wal_path: wal_path, db_file: db_file, committed: committed, dirty: dirty, wal_dirty: wd, committed_pages: page_count, staged_pages: page_count, committed_cat_root: cat_root, staged_cat_root: cat_root, committed_next_tid: next_tid, staged_next_tid: next_tid, wal_salt: wal_salt, wal_end_off: wire_size(WalHeader), wal_frames: 0, wal_last_crc: 0, wal_needs_reset: false, in_txn: false, cfg: cfg })
+                    match list_new(SnapEntry, 8) {
+                        ok(snaps) => {
+                            match list_new(HistPage, 16) {
+                                ok(hist) => {
+                                    return ok(Pager { db_path: db_path, wal_path: wal_path, db_file: db_file, committed: committed, dirty: dirty, wal_dirty: wd, snaps: snaps, hist_pages: hist, commit_seq: 1, view_mode: 0, view_seq: 0, view_cat_root: 0, view_pages: 0, committed_pages: page_count, staged_pages: page_count, committed_cat_root: cat_root, staged_cat_root: cat_root, committed_next_tid: next_tid, staged_next_tid: next_tid, wal_salt: wal_salt, wal_end_off: wire_size(WalHeader), wal_frames: 0, wal_last_crc: 0, wal_needs_reset: false, in_txn: false, cfg: cfg })
+                                }
+                                err(_) => {
+                                    list_free(take snaps)
+                                    map_free(take wd)
+                                    map_free(take dirty)
+                                    map_free(take committed)
+                                    file_close(take db_file)
+                                    return err(DbError.Oom)
+                                }
+                            }
+                        }
+                        err(_) => {
+                            map_free(take wd)
+                            map_free(take dirty)
+                            map_free(take committed)
+                            file_close(take db_file)
+                            return err(DbError.Oom)
+                        }
+                    }
                 }
                 err(_) => {
                     map_free(take dirty)
@@ -543,18 +586,196 @@ pub fn open_pager(db_path_in: read Bytes, cfg: DbConfig) -> Result(Pager, DbErro
 }
 
 pub fn close_pager(p: take Pager) -> Unit with Files {
-    let Pager { db_path: _, wal_path: _, db_file: df, committed: c, dirty: d, wal_dirty: wd, committed_pages: _, staged_pages: _, committed_cat_root: _, staged_cat_root: _, committed_next_tid: _, staged_next_tid: _, wal_salt: _, wal_end_off: _, wal_frames: _, wal_last_crc: _, wal_needs_reset: _, in_txn: _, cfg: _ } = p
+    let Pager { db_path: _, wal_path: _, db_file: df, committed: c, dirty: d, wal_dirty: wd, snaps: sn, hist_pages: hp, commit_seq: _, view_mode: _, view_seq: _, view_cat_root: _, view_pages: _, committed_pages: _, staged_pages: _, committed_cat_root: _, staged_cat_root: _, committed_next_tid: _, staged_next_tid: _, wal_salt: _, wal_end_off: _, wal_frames: _, wal_last_crc: _, wal_needs_reset: _, in_txn: _, cfg: _ } = p
+    list_free(take sn)
+    list_free(take hp)
     map_free(take c)
     map_free(take d)
     map_free(take wd)
     file_close(take df)
 }
 
+pub fn get_db_path(p: read Pager) -> Result(Bytes, DbError) {
+    return map_err(bytes_clone(read p.db_path), |_| => DbError.Oom)
+}
+
+pub fn get_cfg(p: read Pager) -> DbConfig {
+    return p.cfg
+}
+
+pub fn commit_seq(p: read Pager) -> Int {
+    return p.commit_seq
+}
+
+pub fn has_active_snaps(p: read Pager) -> Bool {
+    return list_len(read p.snaps) > 0
+}
+
+pub fn pin_snapshot(p: inout Pager, cid: Int) -> Result(Int, DbError) {
+    let seq = p.commit_seq
+    let se = SnapEntry { cid: cid, snap_seq: seq, cat_root: p.committed_cat_root, page_count: p.committed_pages }
+    let n = list_len(read p.snaps)
+    var i = 0
+    while i < n {
+        let cur = try list_get(read p.snaps, i) else DbError.Oom
+        if cur.cid == cid {
+            try list_set(inout p.snaps, i, se) else DbError.Oom
+            return ok(seq)
+        }
+        i = i +% 1
+    }
+    _ = try list_push(inout p.snaps, se) else DbError.Oom
+    return ok(seq)
+}
+
+pub fn get_snap_seq(p: read Pager, cid: Int) -> Int {
+    let n = list_len(read p.snaps)
+    var i = 0
+    while i < n {
+        match list_get(read p.snaps, i) {
+            ok(cur) => {
+                if cur.cid == cid {
+                    return cur.snap_seq
+                }
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    return -1
+}
+
+pub fn unpin_snapshot(p: inout Pager, cid: Int) -> Unit {
+    match list_new(SnapEntry, 8) {
+        ok(kept_init) => {
+            var kept = kept_init
+            let n = list_len(read p.snaps)
+            var min_seq = 0
+            var has_min = false
+            var i = 0
+            while i < n {
+                match list_get(read p.snaps, i) {
+                    ok(cur) => {
+                        if cur.cid != cid {
+                            if not has_min or cur.snap_seq < min_seq {
+                                min_seq = cur.snap_seq
+                                has_min = true
+                            }
+                            _ = list_push(inout kept, cur)
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                i = i +% 1
+            }
+            list_clear(inout p.snaps)
+            let kn = list_len(read kept)
+            var j = 0
+            while j < kn {
+                match list_get(read kept, j) {
+                    ok(cur) => {
+                        _ = list_push(inout p.snaps, cur)
+                    }
+                    err(_) => {
+                    }
+                }
+                j = j +% 1
+            }
+            list_free(take kept)
+            if not has_min {
+                list_clear(inout p.hist_pages)
+            } else {
+                match list_new(HistPage, 16) {
+                    ok(hkept_init) => {
+                        var hkept = hkept_init
+                        let hn = list_len(read p.hist_pages)
+                        var hi = 0
+                        while hi < hn {
+                            match list_get(read p.hist_pages, hi) {
+                                ok(h) => {
+                                    if h.max_seq >= min_seq {
+                                        _ = list_push(inout hkept, h)
+                                    }
+                                }
+                                err(_) => {
+                                }
+                            }
+                            hi = hi +% 1
+                        }
+                        list_clear(inout p.hist_pages)
+                        let hkn = list_len(read hkept)
+                        var hj = 0
+                        while hj < hkn {
+                            match list_get(read hkept, hj) {
+                                ok(h) => {
+                                    _ = list_push(inout p.hist_pages, h)
+                                }
+                                err(_) => {
+                                }
+                            }
+                            hj = hj +% 1
+                        }
+                        list_free(take hkept)
+                    }
+                    err(_) => {
+                    }
+                }
+            }
+        }
+        err(_) => {
+        }
+    }
+}
+
+pub fn set_view_writer(p: inout Pager) -> Unit {
+    p.view_mode = 0
+}
+
+pub fn set_view_committed(p: inout Pager) -> Unit {
+    p.view_mode = 1
+}
+
+pub fn set_view_snapshot(p: inout Pager, cid: Int) -> Bool {
+    let n = list_len(read p.snaps)
+    var i = 0
+    while i < n {
+        match list_get(read p.snaps, i) {
+            ok(se) => {
+                if se.cid == cid {
+                    p.view_mode = 2
+                    p.view_seq = se.snap_seq
+                    p.view_cat_root = se.cat_root
+                    p.view_pages = se.page_count
+                    return true
+                }
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    return false
+}
+
 pub fn page_count(p: read Pager) -> Int {
+    if p.view_mode == 1 {
+        return p.committed_pages
+    }
+    if p.view_mode == 2 {
+        return p.view_pages
+    }
     return p.staged_pages
 }
 
 pub fn catalog_root(p: read Pager) -> Int {
+    if p.view_mode == 1 {
+        return p.committed_cat_root
+    }
+    if p.view_mode == 2 {
+        return p.view_cat_root
+    }
     return p.staged_cat_root
 }
 
@@ -636,6 +857,46 @@ fn read_committed_from_disk(p: read Pager, pid: Int) -> Result(Bytes, DbError) w
 }
 
 pub fn read_page(p: inout Pager, pid: Int) -> Result(Bytes, DbError) with Files {
+    if p.view_mode == 2 {
+        if pid < 0 or pid >= p.view_pages {
+            return err(DbError.Corrupt)
+        }
+        let hn = list_len(read p.hist_pages)
+        var best_idx = -1
+        var best_seq = 0
+        var i = 0
+        while i < hn {
+            let h = try list_get(read p.hist_pages, i) else DbError.Oom
+            if h.pid == pid and h.max_seq >= p.view_seq {
+                if best_idx < 0 or h.max_seq < best_seq {
+                    best_idx = i
+                    best_seq = h.max_seq
+                }
+            }
+            i = i +% 1
+        }
+        if best_idx >= 0 {
+            let best = try list_get(read p.hist_pages, best_idx) else DbError.Oom
+            return ok(best.data)
+        }
+        if map_has(read p.committed, pid) {
+            return map_err(map_get(read p.committed, pid), |_| => DbError.Oom)
+        }
+        let pb = try read_committed_from_disk(read p, pid)
+        _ = map_put(inout p.committed, pid, read pb)
+        return ok(pb)
+    }
+    if p.view_mode == 1 {
+        if pid < 0 or pid >= p.committed_pages {
+            return err(DbError.Corrupt)
+        }
+        if map_has(read p.committed, pid) {
+            return map_err(map_get(read p.committed, pid), |_| => DbError.Oom)
+        }
+        let pb = try read_committed_from_disk(read p, pid)
+        _ = map_put(inout p.committed, pid, read pb)
+        return ok(pb)
+    }
     if pid < 0 or pid >= p.staged_pages {
         return err(DbError.Corrupt)
     }
@@ -709,6 +970,12 @@ fn undo_wal_dirty(wal_dirty: inout Map(Int, Int), undos: read List(WalIdxUndo)) 
     }
 }
 
+fn truncate_hist(hist: inout List(HistPage), orig_len: Int) -> Unit {
+    while list_len(read hist) > orig_len {
+        _ = list_pop(inout hist)
+    }
+}
+
 fn write_wal_batch(wal_path: read Bytes, off: Int, batch: read ByteBuf) -> Result(Unit, DbError) with Files {
     with wf = try map_err(file_open(read wal_path, 3), |ec| => DbError.Io(ec)) {
         _ = try map_err(file_seek(read wf, off), |ec| => DbError.Io(ec))
@@ -743,6 +1010,42 @@ pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
         let frame_sz = fh_sz +% PAGE_SIZE
         with var batch = try buf_new(n *% frame_sz) else DbError.Oom {
             with var undos = try list_new(WalIdxUndo, n) else DbError.Oom {
+                let orig_hist_len = list_len(read p.hist_pages)
+                if list_len(read p.snaps) > 0 {
+                    var hi = 0
+                    while hi < n {
+                        let hpid = try list_get(read pids, hi) else DbError.Oom
+                        if hpid > 0 and hpid < p.committed_pages {
+                            var old_pb = ""
+                            if map_has(read p.committed, hpid) {
+                                match map_get(read p.committed, hpid) {
+                                    ok(b) => {
+                                        old_pb = b
+                                    }
+                                    err(_) => {
+                                        truncate_hist(inout p.hist_pages, orig_hist_len)
+                                        return err(DbError.Oom)
+                                    }
+                                }
+                            } else {
+                                match read_committed_from_disk(read p, hpid) {
+                                    ok(b) => {
+                                        old_pb = b
+                                    }
+                                    err(e) => {
+                                        truncate_hist(inout p.hist_pages, orig_hist_len)
+                                        return err(e)
+                                    }
+                                }
+                            }
+                            if not is_ok(list_push(inout p.hist_pages, HistPage { pid: hpid, max_seq: p.commit_seq, data: old_pb })) {
+                                truncate_hist(inout p.hist_pages, orig_hist_len)
+                                return err(DbError.Oom)
+                            }
+                        }
+                        hi = hi +% 1
+                    }
+                }
                 var cur_crc = p.wal_last_crc
                 var i = 0
                 while i < n {
@@ -754,6 +1057,7 @@ pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
                         }
                         err(_) => {
                             undo_wal_dirty(inout p.wal_dirty, read undos)
+                            truncate_hist(inout p.hist_pages, orig_hist_len)
                             return err(DbError.Oom)
                         }
                     }
@@ -766,18 +1070,21 @@ pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
                         ok(old_off) => {
                             if not is_ok(list_push(inout undos, WalIdxUndo { page_id: pid, had_old: true, old_off: old_off })) {
                                 undo_wal_dirty(inout p.wal_dirty, read undos)
+                                truncate_hist(inout p.hist_pages, orig_hist_len)
                                 return err(DbError.Oom)
                             }
                         }
                         err(_) => {
                             if not is_ok(list_push(inout undos, WalIdxUndo { page_id: pid, had_old: false, old_off: 0 })) {
                                 undo_wal_dirty(inout p.wal_dirty, read undos)
+                                truncate_hist(inout p.hist_pages, orig_hist_len)
                                 return err(DbError.Oom)
                             }
                         }
                     }
                     if not is_ok(map_put(inout p.wal_dirty, pid, this_off)) {
                         undo_wal_dirty(inout p.wal_dirty, read undos)
+                        truncate_hist(inout p.hist_pages, orig_hist_len)
                         return err(DbError.Oom)
                     }
                     match append_wal_frame(inout batch, pid, commit_pc, p.wal_salt, cur_crc, read pb) {
@@ -786,6 +1093,7 @@ pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
                         }
                         err(e) => {
                             undo_wal_dirty(inout p.wal_dirty, read undos)
+                            truncate_hist(inout p.hist_pages, orig_hist_len)
                             return err(e)
                         }
                     }
@@ -796,6 +1104,7 @@ pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
                     }
                     err(e) => {
                         undo_wal_dirty(inout p.wal_dirty, read undos)
+                        truncate_hist(inout p.hist_pages, orig_hist_len)
                         return err(e)
                     }
                 }
@@ -805,6 +1114,7 @@ pub fn commit_txn(p: inout Pager) -> Result(Unit, DbError) with Files {
                 p.committed_pages = p.staged_pages
                 p.committed_cat_root = p.staged_cat_root
                 p.committed_next_tid = p.staged_next_tid
+                p.commit_seq = p.commit_seq +% 1
                 var j = 0
                 while j < n {
                     match list_get(read pids, j) {

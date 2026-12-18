@@ -1067,6 +1067,12 @@ fn parse_stmt_body(toks: read List(SqlToken), pos: inout Int, st: inout ParsedSt
         if try is_kw_at(read toks, pos, str_slice("TRANSACTION")) or try is_kw_at(read toks, pos, str_slice("WORK")) {
             pos = pos +% 1
         }
+        while not (try is_kind_at(read toks, pos, TOK_SEMI)) and not (try is_kind_at(read toks, pos, TOK_EOF)) {
+            if try is_kw_at(read toks, pos, str_slice("REPEATABLE")) or try is_kw_at(read toks, pos, str_slice("SERIALIZABLE")) {
+                st.if_flag = true
+            }
+            pos = pos +% 1
+        }
         st.kind = STMT_BEGIN
         return ok(())
     }

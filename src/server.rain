@@ -24,8 +24,10 @@ pub struct PortalEntry {
 
 pub linear struct DbEngine {
     pager: Pager,
-    txn_owner: Int,
-    txn_failed: Bool,
+    writer_cid: Int,
+    client_in_txn: Map(Int, Bool),
+    client_txn_failed: Map(Int, Bool),
+    client_has_read: Map(Int, Bool),
     prep_stmts: List(PrepStmt),
     portals: List(PortalEntry),
     sync_skip: Map(Int, Bool)
@@ -45,13 +47,14 @@ struct DbRep {
     reply: Bytes,
     consumed: Int,
     started: Bool,
-    want_close: Bool
+    want_close: Bool,
+    retry_write: Bool
 }
 
 struct DbMail {
     req: DbReq,
     rep: DbRep,
-    txn_owner: Int,
+    writer_cid: Int,
     worker_busy: Bool,
     next_cid: Int
 }
@@ -68,7 +71,53 @@ struct ClientStepOut {
     reply: Bytes,
     consumed: Int,
     started: Bool,
-    want_close: Bool
+    want_close: Bool,
+    retry_write: Bool
+}
+
+fn open_engine_tail(
+    p: take Pager,
+    ps: take List(PrepStmt),
+    pe: take List(PortalEntry),
+    sk: take Map(Int, Bool)
+) -> Result(DbEngine, DbError) with Files {
+    match map_new(Int, Bool, 16) {
+        ok(cit) => {
+            match map_new(Int, Bool, 16) {
+                ok(ctf) => {
+                    match map_new(Int, Bool, 16) {
+                        ok(chr) => {
+                            return ok(DbEngine { pager: p, writer_cid: 0, client_in_txn: cit, client_txn_failed: ctf, client_has_read: chr, prep_stmts: ps, portals: pe, sync_skip: sk })
+                        }
+                        err(_) => {
+                            map_free(take cit)
+                            map_free(take ctf)
+                            list_free(take ps)
+                            list_free(take pe)
+                            map_free(take sk)
+                            Pager.close_pager(take p)
+                            return err(DbError.Oom)
+                        }
+                    }
+                }
+                err(_) => {
+                    map_free(take cit)
+                    list_free(take ps)
+                    list_free(take pe)
+                    map_free(take sk)
+                    Pager.close_pager(take p)
+                    return err(DbError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            list_free(take ps)
+            list_free(take pe)
+            map_free(take sk)
+            Pager.close_pager(take p)
+            return err(DbError.Oom)
+        }
+    }
 }
 
 pub fn open_engine(db_path: read Bytes, cfg: DbConfig) -> Result(DbEngine, DbError) with Files {
@@ -79,7 +128,7 @@ pub fn open_engine(db_path: read Bytes, cfg: DbConfig) -> Result(DbEngine, DbErr
                 ok(pe) => {
                     match map_new(Int, Bool, 16) {
                         ok(sk) => {
-                            return ok(DbEngine { pager: p, txn_owner: 0, txn_failed: false, prep_stmts: ps, portals: pe, sync_skip: sk })
+                            return open_engine_tail(take p, take ps, take pe, take sk)
                         }
                         err(_) => {
                             list_free(take ps)
@@ -104,7 +153,10 @@ pub fn open_engine(db_path: read Bytes, cfg: DbConfig) -> Result(DbEngine, DbErr
 }
 
 pub fn close_engine(eng: take DbEngine) -> Unit with Files {
-    let DbEngine { pager: p_in, txn_owner: _, txn_failed: _, prep_stmts: ps, portals: pe, sync_skip: sk } = eng
+    let DbEngine { pager: p_in, writer_cid: _, client_in_txn: cit, client_txn_failed: ctf, client_has_read: chr, prep_stmts: ps, portals: pe, sync_skip: sk } = eng
+    map_free(take cit)
+    map_free(take ctf)
+    map_free(take chr)
     list_free(take ps)
     list_free(take pe)
     map_free(take sk)
@@ -118,7 +170,7 @@ fn empty_req() -> DbReq {
 }
 
 fn empty_rep() -> DbRep {
-    return DbRep { ready: false, cid: 0, reply: "", consumed: 0, started: false, want_close: false }
+    return DbRep { ready: false, cid: 0, reply: "", consumed: 0, started: false, want_close: false, retry_write: false }
 }
 
 fn err_msg_for(e: read DbError) -> Slice(static) {
@@ -164,87 +216,228 @@ fn deallocate_client_stmt(eng: inout DbEngine, cid: Int, is_all: Bool, name: rea
     }
 }
 
-fn run_sql_string(eng: inout DbEngine, cid: Int, sql: read Bytes, out: inout ByteBuf) -> Result(Unit, DbError) with Files {
+fn map_flag(m: read Map(Int, Bool), cid: Int) -> Bool {
+    if not map_has(read m, cid) {
+        return false
+    }
+    match map_get(read m, cid) {
+        ok(v) => {
+            return v
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+fn client_rfq_status(eng: read DbEngine, cid: Int) -> Int {
+    if map_flag(read eng.client_in_txn, cid) {
+        if map_flag(read eng.client_txn_failed, cid) {
+            return 'E'
+        }
+        return 'T'
+    }
+    return 'I'
+}
+
+fn is_mutating_kind(kind: Int) -> Bool {
+    if kind == STMT_CREATE_TABLE or kind == STMT_DROP_TABLE {
+        return true
+    }
+    if kind == STMT_INSERT or kind == STMT_UPDATE or kind == STMT_DELETE {
+        return true
+    }
+    if kind == STMT_CREATE_INDEX or kind == STMT_DROP_INDEX {
+        return true
+    }
+    return false
+}
+
+fn clear_client_txn(eng: inout DbEngine, cid: Int) -> Unit {
+    Pager.unpin_snapshot(inout eng.pager, cid)
+    _ = map_remove(inout eng.client_in_txn, cid)
+    _ = map_remove(inout eng.client_txn_failed, cid)
+    _ = map_remove(inout eng.client_has_read, cid)
+}
+
+fn exec_mvcc_stmt(
+    eng: inout DbEngine,
+    cid: Int,
+    st: read ParsedStmt,
+    meta: read StmtMeta,
+    params: read List(SqlVal),
+    out: inout ByteBuf,
+    is_ext: Bool,
+    need_wait: inout Bool
+) -> Result(Unit, DbError) with Files {
+    if meta.kind == STMT_BEGIN {
+        if not map_flag(read eng.client_in_txn, cid) {
+            _ = try Pager.pin_snapshot(inout eng.pager, cid)
+            _ = map_put(inout eng.client_in_txn, cid, true)
+            _ = map_put(inout eng.client_txn_failed, cid, false)
+            _ = map_put(inout eng.client_has_read, cid, meta.if_flag)
+        }
+        let tag = "BEGIN"
+        return PgWire.write_command_complete(inout out, read tag)
+    }
+    if meta.kind == STMT_COMMIT {
+        if eng.writer_cid == cid {
+            Pager.set_view_writer(inout eng.pager)
+            match Pager.commit_txn(inout eng.pager) {
+                ok(_) => {
+                    eng.writer_cid = 0
+                }
+                err(e) => {
+                    Pager.rollback_txn(inout eng.pager)
+                    eng.writer_cid = 0
+                    clear_client_txn(inout eng, cid)
+                    return err(e)
+                }
+            }
+        }
+        clear_client_txn(inout eng, cid)
+        let tag = "COMMIT"
+        return PgWire.write_command_complete(inout out, read tag)
+    }
+    if meta.kind == STMT_ROLLBACK {
+        if eng.writer_cid == cid {
+            Pager.rollback_txn(inout eng.pager)
+            eng.writer_cid = 0
+        }
+        clear_client_txn(inout eng, cid)
+        let tag = "ROLLBACK"
+        return PgWire.write_command_complete(inout out, read tag)
+    }
+    if not is_mutating_kind(meta.kind) or meta.is_explain {
+        if eng.writer_cid == cid {
+            Pager.set_view_writer(inout eng.pager)
+        } else if map_flag(read eng.client_in_txn, cid) {
+            _ = Pager.set_view_snapshot(inout eng.pager, cid)
+            _ = map_put(inout eng.client_has_read, cid, true)
+        } else {
+            Pager.set_view_committed(inout eng.pager)
+        }
+        var dummy_txn = false
+        let res = SqlEval.exec_stmt_params(inout eng.pager, read st, read params, inout dummy_txn)
+        Pager.set_view_writer(inout eng.pager)
+        match res {
+            ok(qr_in) => {
+                if meta.kind == STMT_DEALLOCATE {
+                    deallocate_client_stmt(inout eng, cid, meta.if_flag, read meta.index_name)
+                }
+                with qr = qr_in {
+                    if is_ext {
+                        try PgWire.write_query_rows_only(inout out, read qr)
+                    } else {
+                        try PgWire.write_query_result(inout out, read qr)
+                    }
+                } close SqlEval.free_result(take qr)
+                return ok(())
+            }
+            err(e) => {
+                return err(e)
+            }
+        }
+    }
+    if eng.writer_cid != 0 and eng.writer_cid != cid {
+        need_wait = true
+        return ok(())
+    }
+    if map_flag(read eng.client_in_txn, cid) and eng.writer_cid != cid {
+        let sseq = Pager.get_snap_seq(read eng.pager, cid)
+        if map_flag(read eng.client_has_read, cid) and sseq >= 0 and sseq < Pager.commit_seq(read eng.pager) {
+            return err(DbError.TxnConflict)
+        }
+        Pager.begin_txn(inout eng.pager)
+        eng.writer_cid = cid
+        Pager.unpin_snapshot(inout eng.pager, cid)
+    }
+    Pager.set_view_writer(inout eng.pager)
+    var in_txn = eng.writer_cid == cid
+    match SqlEval.exec_stmt_params(inout eng.pager, read st, read params, inout in_txn) {
+        ok(qr_in) => {
+            with qr = qr_in {
+                if is_ext {
+                    try PgWire.write_query_rows_only(inout out, read qr)
+                } else {
+                    try PgWire.write_query_result(inout out, read qr)
+                }
+            } close SqlEval.free_result(take qr)
+            return ok(())
+        }
+        err(e) => {
+            return err(e)
+        }
+    }
+}
+
+fn run_sql_string(
+    eng: inout DbEngine,
+    cid: Int,
+    sql: read Bytes,
+    out: inout ByteBuf,
+    need_wait: inout Bool
+) -> Result(Unit, DbError) with Files {
     let sl = try bytes_slice(read sql, 0, bytes_len(read sql)) else DbError.Oom
-    with var toks = try list_new(SqlToken, 32) else DbError.Oom {
-        match SqlLex.tokenize(sl, inout toks) {
-            ok(_) => {
-                var pos = 0
-                var ran_any = false
-                var stop_err = false
-                while not stop_err {
-                    match SqlParse.parse_next(read toks, inout pos) {
-                        ok(st_in) => {
-                            with st = st_in {
-                                let meta = try SqlParse.stmt_meta(read st)
-                                if meta.kind == STMT_EMPTY {
-                                    if not ran_any {
-                                        try PgWire.write_empty_query(inout out)
+    with var empty_params = try list_new(SqlVal, 1) else DbError.Oom {
+        with var toks = try list_new(SqlToken, 32) else DbError.Oom {
+            match SqlLex.tokenize(sl, inout toks) {
+                ok(_) => {
+                    var pos = 0
+                    var ran_any = false
+                    var stop_err = false
+                    while not stop_err and not need_wait {
+                        match SqlParse.parse_next(read toks, inout pos) {
+                            ok(st_in) => {
+                                with st = st_in {
+                                    let meta = try SqlParse.stmt_meta(read st)
+                                    if meta.kind == STMT_EMPTY {
+                                        if not ran_any {
+                                            try PgWire.write_empty_query(inout out)
+                                        }
+                                        break
                                     }
-                                    break
-                                }
-                                ran_any = true
-                                if eng.txn_owner == cid and eng.txn_failed and meta.kind != STMT_ROLLBACK {
-                                    try PgWire.write_error_response(inout out, str_slice("25P02"), str_slice("current transaction is aborted, commands ignored until end of transaction block"))
-                                    stop_err = true
-                                } else {
-                                    var in_txn = eng.txn_owner == cid
-                                    match SqlEval.exec_stmt(inout eng.pager, read st, inout in_txn) {
-                                        ok(qr_in) => {
-                                            if meta.kind == STMT_DEALLOCATE {
-                                                deallocate_client_stmt(inout eng, cid, meta.if_flag, read meta.index_name)
+                                    ran_any = true
+                                    if map_flag(read eng.client_in_txn, cid) and map_flag(read eng.client_txn_failed, cid) and meta.kind != STMT_ROLLBACK {
+                                        try PgWire.write_error_response(inout out, str_slice("25P02"), str_slice("current transaction is aborted, commands ignored until end of transaction block"))
+                                        stop_err = true
+                                    } else {
+                                        match exec_mvcc_stmt(inout eng, cid, read st, read meta, read empty_params, inout out, false, inout need_wait) {
+                                            ok(_) => {
                                             }
-                                            with qr = qr_in {
-                                                try PgWire.write_query_result(inout out, read qr)
-                                            } close SqlEval.free_result(take qr)
-                                            if in_txn {
-                                                eng.txn_owner = cid
-                                                if meta.kind == STMT_ROLLBACK {
-                                                    eng.txn_failed = false
+                                            err(e) => {
+                                                if map_flag(read eng.client_in_txn, cid) {
+                                                    _ = map_put(inout eng.client_txn_failed, cid, true)
                                                 }
-                                            } else if eng.txn_owner == cid {
-                                                eng.txn_owner = 0
-                                                eng.txn_failed = false
+                                                try PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
+                                                stop_err = true
                                             }
-                                        }
-                                        err(e) => {
-                                            if eng.txn_owner == cid {
-                                                eng.txn_failed = true
-                                            }
-                                            try PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
-                                            stop_err = true
                                         }
                                     }
-                                }
-                            } close SqlParse.free_parsed_stmt(take st)
-                        }
-                        err(e) => {
-                            if eng.txn_owner == cid {
-                                eng.txn_failed = true
+                                } close SqlParse.free_parsed_stmt(take st)
                             }
-                            try PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
-                            stop_err = true
+                            err(e) => {
+                                if map_flag(read eng.client_in_txn, cid) {
+                                    _ = map_put(inout eng.client_txn_failed, cid, true)
+                                }
+                                try PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
+                                stop_err = true
+                            }
                         }
                     }
                 }
-            }
-            err(e) => {
-                if eng.txn_owner == cid {
-                    eng.txn_failed = true
+                err(e) => {
+                    if map_flag(read eng.client_in_txn, cid) {
+                        _ = map_put(inout eng.client_txn_failed, cid, true)
+                    }
+                    try PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
                 }
-                try PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
             }
-        }
-    } close list_free(take toks)
-    var status = 'I'
-    if eng.txn_owner == cid {
-        if eng.txn_failed {
-            status = 'E'
-        } else {
-            status = 'T'
-        }
+        } close list_free(take toks)
+    } close list_free(take empty_params)
+    if not need_wait {
+        try PgWire.write_ready_for_query(inout out, client_rfq_status(read eng, cid))
     }
-    try PgWire.write_ready_for_query(inout out, status)
     return ok(())
 }
 
@@ -402,8 +595,8 @@ fn cleanup_client_ext(eng: inout DbEngine, cid: Int) -> Unit {
 
 fn record_ext_error(eng: inout DbEngine, cid: Int, e: read DbError, out: inout ByteBuf) -> Result(Unit, DbError) {
     _ = map_put(inout eng.sync_skip, cid, true)
-    if eng.txn_owner == cid {
-        eng.txn_failed = true
+    if map_flag(read eng.client_in_txn, cid) {
+        _ = map_put(inout eng.client_txn_failed, cid, true)
     }
     return PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
 }
@@ -519,7 +712,16 @@ fn handle_ext_describe(eng: inout DbEngine, cid: Int, body: read Bytes, out: ino
                 try SqlLex.tokenize(sl, inout toks)
                 var pos = 0
                 with st = try SqlParse.parse_next(read toks, inout pos) {
-                    match SqlEval.describe_stmt(inout eng.pager, read st) {
+                    if eng.writer_cid == cid {
+                        Pager.set_view_writer(inout eng.pager)
+                    } else if map_flag(read eng.client_in_txn, cid) {
+                        _ = Pager.set_view_snapshot(inout eng.pager, cid)
+                    } else {
+                        Pager.set_view_committed(inout eng.pager)
+                    }
+                    let dres = SqlEval.describe_stmt(inout eng.pager, read st)
+                    Pager.set_view_writer(inout eng.pager)
+                    match dres {
                         ok(qr_in) => {
                             with qr = qr_in {
                                 if SqlEval.res_has_rows(read qr) {
@@ -543,7 +745,13 @@ fn handle_ext_describe(eng: inout DbEngine, cid: Int, body: read Bytes, out: ino
     return ok(())
 }
 
-fn handle_ext_execute(eng: inout DbEngine, cid: Int, body: read Bytes, out: inout ByteBuf) -> Result(Unit, DbError) with Files {
+fn handle_ext_execute(
+    eng: inout DbEngine,
+    cid: Int,
+    body: read Bytes,
+    out: inout ByteBuf,
+    need_wait: inout Bool
+) -> Result(Unit, DbError) with Files {
     match PgWire.decode_execute_body(read body) {
         ok(em) => {
             let pidx = find_portal_idx(read eng.portals, cid, read em.portal_name)
@@ -564,25 +772,14 @@ fn handle_ext_execute(eng: inout DbEngine, cid: Int, body: read Bytes, out: inou
                     var pos = 0
                     with st = try SqlParse.parse_next(read toks, inout pos) {
                         let meta = try SqlParse.stmt_meta(read st)
-                        if eng.txn_owner == cid and eng.txn_failed and meta.kind != STMT_ROLLBACK {
+                        if meta.kind == STMT_EMPTY {
+                            try PgWire.write_empty_query(inout out)
+                        } else if map_flag(read eng.client_in_txn, cid) and map_flag(read eng.client_txn_failed, cid) and meta.kind != STMT_ROLLBACK {
                             _ = map_put(inout eng.sync_skip, cid, true)
                             try PgWire.write_error_response(inout out, str_slice("25P02"), str_slice("current transaction is aborted, commands ignored until end of transaction block"))
                         } else {
-                            var in_txn = eng.txn_owner == cid
-                            match SqlEval.exec_stmt_params(inout eng.pager, read st, read params, inout in_txn) {
-                                ok(qr_in) => {
-                                    with qr = qr_in {
-                                        try PgWire.write_query_rows_only(inout out, read qr)
-                                    } close SqlEval.free_result(take qr)
-                                    if in_txn {
-                                        eng.txn_owner = cid
-                                        if meta.kind == STMT_ROLLBACK {
-                                            eng.txn_failed = false
-                                        }
-                                    } else if eng.txn_owner == cid {
-                                        eng.txn_owner = 0
-                                        eng.txn_failed = false
-                                    }
+                            match exec_mvcc_stmt(inout eng, cid, read st, read meta, read params, inout out, true, inout need_wait) {
+                                ok(_) => {
                                 }
                                 err(e) => {
                                     try record_ext_error(inout eng, cid, read e, inout out)
@@ -633,9 +830,10 @@ fn process_rx_bytes(
     let sl = try bytes_slice(read rx_data, 0, n) else DbError.Oom
     var started = started_in
     var want_close = false
+    var need_wait = false
     var pos = 0
     with var out = try buf_new(256) else DbError.Oom {
-        while pos < n and not want_close {
+        while pos < n and not want_close and not need_wait {
             if pos < 0 or pos > n or n > slice_len(sl) {
                 break
             }
@@ -671,19 +869,11 @@ fn process_rx_bytes(
                             want_close = true
                         } else if fr.kind == FRAME_SYNC {
                             _ = map_remove(inout eng.sync_skip, cid)
-                            var st_ch = 'I'
-                            if eng.txn_owner == cid {
-                                if eng.txn_failed {
-                                    st_ch = 'E'
-                                } else {
-                                    st_ch = 'T'
-                                }
-                            }
-                            try PgWire.write_ready_for_query(inout out, st_ch)
+                            try PgWire.write_ready_for_query(inout out, client_rfq_status(read eng, cid))
                         } else if fr.kind == FRAME_FLUSH {
                         } else if fr.kind == FRAME_QUERY {
                             _ = map_remove(inout eng.sync_skip, cid)
-                            try run_sql_string(inout eng, cid, read fr.sql, inout out)
+                            try run_sql_string(inout eng, cid, read fr.sql, inout out, inout need_wait)
                         } else if fr.kind == FRAME_PARSE {
                             if not is_sync_skip(read eng, cid) {
                                 try handle_ext_parse(inout eng, cid, read fr.sql, inout out)
@@ -698,7 +888,7 @@ fn process_rx_bytes(
                             }
                         } else if fr.kind == FRAME_EXECUTE {
                             if not is_sync_skip(read eng, cid) {
-                                try handle_ext_execute(inout eng, cid, read fr.sql, inout out)
+                                try handle_ext_execute(inout eng, cid, read fr.sql, inout out, inout need_wait)
                             }
                         } else if fr.kind == FRAME_CLOSE {
                             if not is_sync_skip(read eng, cid) {
@@ -706,11 +896,7 @@ fn process_rx_bytes(
                             }
                         } else {
                             try PgWire.write_error_response(inout out, str_slice("0A000"), str_slice("unsupported PostgreSQL wire message"))
-                            var st_ch = 'I'
-                            if eng.txn_owner == cid {
-                                st_ch = 'T'
-                            }
-                            try PgWire.write_ready_for_query(inout out, st_ch)
+                            try PgWire.write_ready_for_query(inout out, client_rfq_status(read eng, cid))
                         }
                     }
                     err(_) => {
@@ -719,9 +905,12 @@ fn process_rx_bytes(
                 }
             }
         }
+        if need_wait {
+            return ok(ClientStepOut { reply: "", consumed: 0, started: started_in, want_close: false, retry_write: true })
+        }
         let osl = try buf_slice(read out, 0, buf_len(read out)) else DbError.Oom
         let rep = try bytes_from_slice(osl) else DbError.Oom
-        return ok(ClientStepOut { reply: rep, consumed: pos, started: started, want_close: want_close })
+        return ok(ClientStepOut { reply: rep, consumed: pos, started: started, want_close: want_close, retry_write: false })
     } close buf_free(take out)
 }
 
@@ -752,19 +941,19 @@ fn db_worker(
                 running = false
             } else if job.disconnect {
                 cleanup_client_ext(inout eng, job.cid)
-                if eng.txn_owner == job.cid {
+                if eng.writer_cid == job.cid {
                     Pager.rollback_txn(inout eng.pager)
-                    eng.txn_owner = 0
-                    eng.txn_failed = false
+                    eng.writer_cid = 0
                 }
-                let next_owner = eng.txn_owner
+                clear_client_txn(inout eng, job.cid)
+                let next_writer = eng.writer_cid
                 when (inout mail_c) {
-                    mail_c.txn_owner = next_owner
+                    mail_c.writer_cid = next_writer
                     mail_c.worker_busy = false
-                    mail_c.rep = DbRep { ready: true, cid: job.cid, reply: "", consumed: 0, started: job.started, want_close: true }
+                    mail_c.rep = DbRep { ready: true, cid: job.cid, reply: "", consumed: 0, started: job.started, want_close: true, retry_write: false }
                 }
             } else {
-                var step = ClientStepOut { reply: "", consumed: 0, started: job.started, want_close: true }
+                var step = ClientStepOut { reply: "", consumed: 0, started: job.started, want_close: true, retry_write: false }
                 match process_rx_bytes(inout eng, job.cid, read job.rx_data, job.started) {
                     ok(s) => {
                         step = s
@@ -772,11 +961,11 @@ fn db_worker(
                     err(_) => {
                     }
                 }
-                let next_owner = eng.txn_owner
+                let next_writer = eng.writer_cid
                 when (inout mail_c) {
-                    mail_c.txn_owner = next_owner
+                    mail_c.writer_cid = next_writer
                     mail_c.worker_busy = false
-                    mail_c.rep = DbRep { ready: true, cid: job.cid, reply: step.reply, consumed: step.consumed, started: step.started, want_close: step.want_close }
+                    mail_c.rep = DbRep { ready: true, cid: job.cid, reply: step.reply, consumed: step.consumed, started: step.started, want_close: step.want_close, retry_write: step.retry_write }
                 }
             }
         }
@@ -815,41 +1004,50 @@ fn submit_and_wait(
     disconnect: Bool,
     rx_bytes: read Bytes
 ) -> ClientStepOut {
-    let sent = when (inout mail_c, read stop_c) {
-        if stop_c {
-            yield false
-        }
-        if mail_c.req.active or mail_c.worker_busy or mail_c.rep.ready {
-            retry
-        }
-        if not disconnect and mail_c.txn_owner != 0 and mail_c.txn_owner != cid {
-            retry
-        }
-        var cp = ""
-        match bytes_clone(read rx_bytes) {
-            ok(b) => {
-                cp = b
-            }
-            err(_) => {
-            }
-        }
-        mail_c.req = DbReq { active: true, cid: cid, started: started, disconnect: disconnect, rx_data: cp }
-        yield true
-    }
-    if not sent {
-        return ClientStepOut { reply: "", consumed: 0, started: started, want_close: true }
-    }
-    return when (inout mail_c, read stop_c) {
-        if not (mail_c.rep.ready and mail_c.rep.cid == cid) {
+    var need_writer = false
+    while true {
+        let sent = when (inout mail_c, read stop_c) {
             if stop_c {
-                yield ClientStepOut { reply: "", consumed: 0, started: started, want_close: true }
+                yield false
             }
-            retry
+            if mail_c.req.active or mail_c.worker_busy or mail_c.rep.ready {
+                retry
+            }
+            if not disconnect and need_writer and mail_c.writer_cid != 0 and mail_c.writer_cid != cid {
+                retry
+            }
+            var cp = ""
+            match bytes_clone(read rx_bytes) {
+                ok(b) => {
+                    cp = b
+                }
+                err(_) => {
+                }
+            }
+            mail_c.req = DbReq { active: true, cid: cid, started: started, disconnect: disconnect, rx_data: cp }
+            yield true
         }
-        let r = mail_c.rep
-        mail_c.rep = empty_rep()
-        yield ClientStepOut { reply: r.reply, consumed: r.consumed, started: r.started, want_close: r.want_close }
+        if not sent {
+            return ClientStepOut { reply: "", consumed: 0, started: started, want_close: true, retry_write: false }
+        }
+        let step = when (inout mail_c, read stop_c) {
+            if not (mail_c.rep.ready and mail_c.rep.cid == cid) {
+                if stop_c {
+                    yield ClientStepOut { reply: "", consumed: 0, started: started, want_close: true, retry_write: false }
+                }
+                retry
+            }
+            let r = mail_c.rep
+            mail_c.rep = empty_rep()
+            yield ClientStepOut { reply: r.reply, consumed: r.consumed, started: r.started, want_close: r.want_close, retry_write: r.retry_write }
+        }
+        if step.retry_write {
+            need_writer = true
+        } else {
+            return step
+        }
     }
+    return ClientStepOut { reply: "", consumed: 0, started: started, want_close: true, retry_write: false }
 }
 
 fn handle_client(
@@ -969,7 +1167,7 @@ pub fn serve(
     _ = signal_listen(2)
     _ = signal_listen(15)
     let eng = try open_engine(read db_path, cfg)
-    with cown mail_c = (DbMail { req: empty_req(), rep: empty_rep(), txn_owner: 0, worker_busy: false, next_cid: 1 }) {
+    with cown mail_c = (DbMail { req: empty_req(), rep: empty_rep(), writer_cid: 0, worker_busy: false, next_cid: 1 }) {
         with cown stop_c = false {
             match tcp_listen_addr(read host, port) {
                 ok(lst_in) => {
