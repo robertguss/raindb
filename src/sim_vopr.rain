@@ -241,10 +241,34 @@ fn run_vopr_scenario(path: read Bytes) -> Result(Unit, DbError) with Files {
         try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (1, 100, 'a')"), inout in_txn)
         try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (2, 100, 'b')"), inout in_txn)
         try exec_retry(inout p, str_slice("INSERT INTO accounts VALUES (3, 100, 'c')"), inout in_txn)
+        let pinned = is_ok(Pager.pin_snapshot(inout p, 77))
         _ = transfer_txn(inout p, 1, 2, 25, inout in_txn)
         if in_txn {
             Pager.rollback_txn(inout p)
             in_txn = false
+        }
+        if pinned {
+            if Pager.set_view_snapshot(inout p, 77) {
+                var snap_txn = false
+                match query_single_int(inout p, str_slice("SELECT bal FROM accounts WHERE id = 1"), inout snap_txn) {
+                    ok(old_bal) => {
+                        if old_bal != 100 {
+                            Pager.set_view_writer(inout p)
+                            Pager.unpin_snapshot(inout p, 77)
+                            return err(DbError.Corrupt)
+                        }
+                    }
+                    err(e) => {
+                        if not is_transient_err(read e) {
+                            Pager.set_view_writer(inout p)
+                            Pager.unpin_snapshot(inout p, 77)
+                            return err(e)
+                        }
+                    }
+                }
+                Pager.set_view_writer(inout p)
+            }
+            Pager.unpin_snapshot(inout p, 77)
         }
         if is_ok(exec_sql(inout p, str_slice("BEGIN"), inout in_txn)) and in_txn {
             _ = exec_sql(inout p, str_slice("INSERT INTO accounts VALUES (999, 5000, 'ghost')"), inout in_txn)
