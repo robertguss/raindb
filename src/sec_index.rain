@@ -1,0 +1,316 @@
+module SecIndex
+
+import Types
+import Crc32
+import Pager
+import BTree
+import Catalog
+
+wire(le) struct PkWire {
+    pk: i64
+}
+
+wire(le) struct FloatKeyWire {
+    v: f64
+}
+
+fn fnv32_bytes(data: read Bytes) -> Int {
+    var h = 0x811C9DC5
+    match bytes_slice(read data, 0, bytes_len(read data)) {
+        ok(sl) => {
+            let n = slice_len(sl)
+            var i = 0
+            while i < n {
+                h = ((h ^ (sl[i] & 0xFF)) *% 0x01000193) & 0xFFFFFFFF
+                i = i +% 1
+            }
+        }
+        err(_) => {
+        }
+    }
+    return h
+}
+
+fn hash_bytes_64(data: read Bytes) -> Int {
+    let h1 = Crc32.checksum_bytes(read data) & 0x7FFFFFFF
+    let h2 = fnv32_bytes(read data) & 0xFFFFFFFF
+    return (h1 << 32) | h2
+}
+
+pub fn index_key_for_val(v: read SqlVal) -> Result(Int, DbError) {
+    if v.tag == VAL_NULL {
+        return err(DbError.NotFound)
+    }
+    if v.tag == VAL_INT {
+        return ok(v.i)
+    }
+    if v.tag == VAL_BOOL {
+        if v.b {
+            return ok(1)
+        }
+        return ok(0)
+    }
+    if v.tag == VAL_TEXT {
+        return ok(hash_bytes_64(read v.s))
+    }
+    if v.tag == VAL_FLOAT {
+        with var fb = try buf_new(8) else DbError.Oom {
+            try wire_append(inout fb, FloatKeyWire { v: v.f }) else DbError.Oom
+            let sl = try buf_slice(read fb, 0, buf_len(read fb)) else DbError.Oom
+            let raw = try bytes_from_slice(sl) else DbError.Oom
+            return ok(hash_bytes_64(read raw))
+        } close buf_free(take fb)
+    }
+    return err(DbError.NotFound)
+}
+
+fn encode_pk_list(pks: read List(Int)) -> Result(Bytes, DbError) {
+    let n = list_len(read pks)
+    with var b = try buf_new(n *% 8 +% 8) else DbError.Oom {
+        var i = 0
+        while i < n {
+            let pk = try list_get(read pks, i) else DbError.Oom
+            try wire_append(inout b, PkWire { pk: pk }) else DbError.Oom
+            i = i +% 1
+        }
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+fn decode_pk_list(raw: read Bytes, out: inout List(Int)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    let total = bytes_len(read raw)
+    let sl = try bytes_slice(read raw, 0, total) else DbError.Corrupt
+    let sz = wire_size(PkWire)
+    var off = 0
+    while off +% sz <= slice_len(sl) {
+        let end = off +% sz
+        if off < 0 or end < off or end > slice_len(sl) {
+            return err(DbError.Corrupt)
+        }
+        let w = try wire_decode(PkWire, sl[off .. end]) else DbError.Corrupt
+        _ = try list_push(inout out, w.pk) else DbError.Oom
+        off = end
+    }
+    return ok(())
+}
+
+pub fn lookup_pks(
+    p: inout Pager,
+    im: read IndexMeta,
+    val: read SqlVal,
+    out_pks: inout List(Int)
+) -> Result(Unit, DbError) with Files {
+    list_clear(inout out_pks)
+    if val.tag == VAL_NULL {
+        return ok(())
+    }
+    let ikey = try index_key_for_val(read val)
+    match BTree.get_key(inout p, im.root_page, ikey) {
+        ok(raw) => {
+            return decode_pk_list(read raw, inout out_pks)
+        }
+        err(e) => {
+            if Eq.eq(read e, read DbError.NotFound) {
+                return ok(())
+            }
+            return err(e)
+        }
+    }
+}
+
+pub fn insert_entry(
+    p: inout Pager,
+    tm: read TableMeta,
+    im: inout IndexMeta,
+    val: read SqlVal,
+    pk: Int
+) -> Result(Unit, DbError) with Files {
+    if val.tag == VAL_NULL {
+        return ok(())
+    }
+    let ikey = try index_key_for_val(read val)
+    with var pks = try list_new(Int, 8) else DbError.Oom {
+        match BTree.get_key(inout p, im.root_page, ikey) {
+            ok(raw) => {
+                try decode_pk_list(read raw, inout pks)
+            }
+            err(e) => {
+                if not Eq.eq(read e, read DbError.NotFound) {
+                    return err(e)
+                }
+            }
+        }
+        let pn = list_len(read pks)
+        var already = false
+        if im.is_unique and pn > 0 {
+            with var row = try list_new(SqlVal, 8) else DbError.Oom {
+                var i = 0
+                while i < pn {
+                    let epk = try list_get(read pks, i) else DbError.Oom
+                    if epk == pk {
+                        already = true
+                    } else {
+                        match BTree.get_key(inout p, tm.root_page, epk) {
+                            ok(rbytes) => {
+                                try BTree.decode_row(read rbytes, inout row)
+                                if im.col_idx >= 0 and im.col_idx < list_len(read row) {
+                                    let ev = try list_get(read row, im.col_idx) else DbError.Corrupt
+                                    if Types.val_cmp(read ev, read val) == 0 {
+                                        return err(DbError.DuplicateKey)
+                                    }
+                                }
+                            }
+                            err(e) => {
+                                if not Eq.eq(read e, read DbError.NotFound) {
+                                    return err(e)
+                                }
+                            }
+                        }
+                    }
+                    i = i +% 1
+                }
+            } close list_free(take row)
+        } else {
+            var i = 0
+            while i < pn {
+                let epk = try list_get(read pks, i) else DbError.Oom
+                if epk == pk {
+                    already = true
+                    break
+                }
+                i = i +% 1
+            }
+        }
+        if not already {
+            _ = try list_push(inout pks, pk) else DbError.Oom
+            let enc = try encode_pk_list(read pks)
+            let old_root = im.root_page
+            im.root_page = try BTree.put_key(inout p, im.root_page, ikey, read enc, false)
+            if im.root_page != old_root {
+                try Catalog.update_index_meta(inout p, read im)
+            }
+        }
+    } close list_free(take pks)
+    return ok(())
+}
+
+pub fn delete_entry(
+    p: inout Pager,
+    im: inout IndexMeta,
+    val: read SqlVal,
+    pk: Int
+) -> Result(Unit, DbError) with Files {
+    if val.tag == VAL_NULL {
+        return ok(())
+    }
+    let ikey = try index_key_for_val(read val)
+    with var pks = try list_new(Int, 8) else DbError.Oom {
+        match BTree.get_key(inout p, im.root_page, ikey) {
+            ok(raw) => {
+                try decode_pk_list(read raw, inout pks)
+            }
+            err(e) => {
+                if Eq.eq(read e, read DbError.NotFound) {
+                    return ok(())
+                }
+                return err(e)
+            }
+        }
+        with var kept = try list_new(Int, list_len(read pks) +% 1) else DbError.Oom {
+            let pn = list_len(read pks)
+            var i = 0
+            while i < pn {
+                let epk = try list_get(read pks, i) else DbError.Oom
+                if epk != pk {
+                    _ = try list_push(inout kept, epk) else DbError.Oom
+                }
+                i = i +% 1
+            }
+            if list_len(read kept) == 0 {
+                _ = try BTree.delete_key(inout p, im.root_page, ikey)
+            } else {
+                let enc = try encode_pk_list(read kept)
+                let old_root = im.root_page
+                im.root_page = try BTree.put_key(inout p, im.root_page, ikey, read enc, false)
+                if im.root_page != old_root {
+                    try Catalog.update_index_meta(inout p, read im)
+                }
+            }
+        } close list_free(take kept)
+    } close list_free(take pks)
+    return ok(())
+}
+
+pub fn backfill_index(
+    p: inout Pager,
+    tm: read TableMeta,
+    im: inout IndexMeta
+) -> Result(Unit, DbError) with Files {
+    with var kvs = try list_new(KvEntry, 32) else DbError.Oom {
+        try BTree.scan_all(inout p, tm.root_page, inout kvs)
+        let n = list_len(read kvs)
+        with var row = try list_new(SqlVal, 8) else DbError.Oom {
+            var i = 0
+            while i < n {
+                let kv = try list_get(read kvs, i) else DbError.Oom
+                try BTree.decode_row(read kv.val, inout row)
+                if im.col_idx >= 0 and im.col_idx < list_len(read row) {
+                    let v = try list_get(read row, im.col_idx) else DbError.Corrupt
+                    try insert_entry(inout p, read tm, inout im, read v, kv.key)
+                }
+                i = i +% 1
+            }
+        } close list_free(take row)
+    } close list_free(take kvs)
+    try Catalog.update_index_meta(inout p, read im)
+    return ok(())
+}
+
+test "sec_index supports text/int lookup, delete, and unique enforcement" {
+    handle Files with MockFiles {
+        let path = "/test_sec_idx.db"
+        with var p = try Pager.open_pager(read path, Types.vopr_config()) else 1 {
+            Pager.begin_txn(inout p)
+            with var cols = try list_new(ColDef, 2) else 2 {
+                _ = try list_push(inout cols, ColDef { name: "id", col_type: COL_INT, is_pk: true, not_null: true }) else 3
+                _ = try list_push(inout cols, ColDef { name: "email", col_type: COL_TEXT, is_pk: false, not_null: false }) else 4
+                var tm = try Catalog.create_table(inout p, "users", read cols, false) else 5
+                with var r1 = try list_new(SqlVal, 2) else 6 {
+                    _ = try list_push(inout r1, Types.val_int(1)) else 7
+                    _ = try list_push(inout r1, Types.val_text("a@x.io")) else 8
+                    let enc1 = try BTree.encode_row(read r1) else 9
+                    tm.root_page = try BTree.put_key(inout p, tm.root_page, 1, read enc1, true) else 10
+                } close list_free(take r1)
+                with var r2 = try list_new(SqlVal, 2) else 11 {
+                    _ = try list_push(inout r2, Types.val_int(2)) else 12
+                    _ = try list_push(inout r2, Types.val_text("b@x.io")) else 13
+                    let enc2 = try BTree.encode_row(read r2) else 14
+                    tm.root_page = try BTree.put_key(inout p, tm.root_page, 2, read enc2, true) else 15
+                } close list_free(take r2)
+                try Catalog.update_table_meta(inout p, read tm) else 16
+                var im = try Catalog.create_index(inout p, "idx_users_email", tm.table_id, 1, true, false) else 17
+                try backfill_index(inout p, read tm, inout im) else 18
+                with var found = try list_new(Int, 4) else 19 {
+                    let probe = Types.val_text("b@x.io")
+                    try lookup_pks(inout p, read im, read probe, inout found) else 20
+                    expect_eq(list_len(read found), 1)
+                    expect_eq(try list_get(read found, 0) else 21, 2)
+                    match insert_entry(inout p, read tm, inout im, read probe, 3) {
+                        ok(_) => {
+                            expect(false)
+                        }
+                        err(e) => {
+                            expect(Eq.eq(read e, read DbError.DuplicateKey))
+                        }
+                    }
+                    try delete_entry(inout p, inout im, read probe, 2) else 22
+                    try lookup_pks(inout p, read im, read probe, inout found) else 23
+                    expect_eq(list_len(read found), 0)
+                } close list_free(take found)
+            } close list_free(take cols)
+            try Pager.commit_txn(inout p) else 24
+        } close Pager.close_pager(take p)
+    }
+}

@@ -20,6 +20,16 @@ wire(le) struct ColMetaHdr {
     name_len: u16
 }
 
+wire(le) struct IndexMetaHdr {
+    index_id: u32,
+    table_id: u32,
+    root_page: u32,
+    col_idx: i32,
+    flags: u8,
+    name_len: u16,
+    reserved: u8
+}
+
 pub struct TableMeta {
     table_id: Int,
     name: Bytes,
@@ -27,6 +37,15 @@ pub struct TableMeta {
     pk_col: Int,
     next_rowid: Int,
     col_blob: Bytes
+}
+
+pub struct IndexMeta {
+    index_id: Int,
+    name: Bytes,
+    table_id: Int,
+    col_idx: Int,
+    is_unique: Bool,
+    root_page: Int
 }
 
 fn encode_cols_blob(cols: read List(ColDef)) -> Result(Bytes, DbError) {
@@ -112,6 +131,41 @@ fn decode_table_meta(raw: read Bytes) -> Result(TableMeta, DbError) {
     return ok(TableMeta { table_id: hdr.table_id, name: nm, root_page: hdr.root_page, pk_col: hdr.pk_col, next_rowid: hdr.next_rowid, col_blob: cb })
 }
 
+fn encode_index_meta(im: read IndexMeta) -> Result(Bytes, DbError) {
+    with var b = try buf_new(64) else DbError.Oom {
+        let nlen = bytes_len(read im.name)
+        var fl = 0
+        if im.is_unique {
+            fl = 1
+        }
+        var ci = im.col_idx
+        if ci < 0 or ci > 65535 {
+            ci = 0
+        }
+        let hdr = IndexMetaHdr { index_id: im.index_id & 0xFFFFFFFF, table_id: im.table_id & 0xFFFFFFFF, root_page: im.root_page & 0xFFFFFFFF, col_idx: ci, flags: fl & 0xFF, name_len: nlen & 0xFFFF, reserved: 0 }
+        try wire_append(inout b, hdr) else DbError.Oom
+        try buf_append_bytes(inout b, read im.name) else DbError.Oom
+        let sl = try buf_slice(read b, 0, buf_len(read b)) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take b)
+}
+
+fn decode_index_meta(raw: read Bytes) -> Result(IndexMeta, DbError) {
+    let total = bytes_len(read raw)
+    let sl = try bytes_slice(read raw, 0, total) else DbError.Corrupt
+    let hsz = wire_size(IndexMetaHdr)
+    if hsz > slice_len(sl) {
+        return err(DbError.Corrupt)
+    }
+    let hdr = try wire_decode(IndexMetaHdr, sl[0 .. hsz]) else DbError.Corrupt
+    let nend = hsz +% hdr.name_len
+    if nend < hsz or nend > slice_len(sl) {
+        return err(DbError.Corrupt)
+    }
+    let nm = try bytes_from_slice(sl[hsz .. nend]) else DbError.Oom
+    return ok(IndexMeta { index_id: hdr.index_id, name: nm, table_id: hdr.table_id, col_idx: hdr.col_idx, is_unique: (hdr.flags & 1) != 0, root_page: hdr.root_page })
+}
+
 fn ensure_catalog_root(p: inout Pager) -> Result(Int, DbError) {
     let cur = Pager.catalog_root(read p)
     if cur > 0 {
@@ -134,12 +188,129 @@ pub fn list_tables(p: inout Pager, out: inout List(TableMeta)) -> Result(Unit, D
         var i = 0
         while i < n {
             let e = try list_get(read kvs, i) else DbError.Oom
-            let tm = try decode_table_meta(read e.val)
-            _ = try list_push(inout out, tm) else DbError.Oom
+            if e.key > 0 {
+                let tm = try decode_table_meta(read e.val)
+                _ = try list_push(inout out, tm) else DbError.Oom
+            }
             i = i +% 1
         }
     } close list_free(take kvs)
     return ok(())
+}
+
+pub fn list_indexes(p: inout Pager, out: inout List(IndexMeta)) -> Result(Unit, DbError) with Files {
+    list_clear(inout out)
+    let croot = Pager.catalog_root(read p)
+    if croot == 0 {
+        return ok(())
+    }
+    with var kvs = try list_new(KvEntry, 16) else DbError.Oom {
+        try BTree.scan_all(inout p, croot, inout kvs)
+        let n = list_len(read kvs)
+        var i = 0
+        while i < n {
+            let e = try list_get(read kvs, i) else DbError.Oom
+            if e.key < 0 {
+                let im = try decode_index_meta(read e.val)
+                _ = try list_push(inout out, im) else DbError.Oom
+            }
+            i = i +% 1
+        }
+    } close list_free(take kvs)
+    return ok(())
+}
+
+pub fn list_table_indexes(p: inout Pager, table_id: Int, out: inout List(IndexMeta)) -> Result(Unit, DbError) with Files {
+    list_clear(inout out)
+    with var all = try list_new(IndexMeta, 16) else DbError.Oom {
+        try list_indexes(inout p, inout all)
+        let n = list_len(read all)
+        var i = 0
+        while i < n {
+            let im = try list_get(read all, i) else DbError.Oom
+            if im.table_id == table_id {
+                _ = try list_push(inout out, im) else DbError.Oom
+            }
+            i = i +% 1
+        }
+    } close list_free(take all)
+    return ok(())
+}
+
+pub fn find_index[r](p: inout Pager, name: Slice(r)) -> Result(IndexMeta, DbError) with Files {
+    with var all = try list_new(IndexMeta, 16) else DbError.Oom {
+        try list_indexes(inout p, inout all)
+        let n = list_len(read all)
+        var i = 0
+        while i < n {
+            let im = try list_get(read all, i) else DbError.Oom
+            if name_eq_ci(read im.name, name) {
+                return ok(im)
+            }
+            i = i +% 1
+        }
+    } close list_free(take all)
+    return err(DbError.NotFound)
+}
+
+pub fn create_index(
+    p: inout Pager,
+    name: read Bytes,
+    table_id: Int,
+    col_idx: Int,
+    is_unique: Bool,
+    if_not_exists: Bool
+) -> Result(IndexMeta, DbError) with Files {
+    let nsl = try bytes_slice(read name, 0, bytes_len(read name)) else DbError.Oom
+    match find_index(inout p, nsl) {
+        ok(existing) => {
+            if if_not_exists {
+                return ok(existing)
+            }
+            return err(DbError.DuplicateKey)
+        }
+        err(e) => {
+            if not Eq.eq(read e, read DbError.NotFound) {
+                return err(e)
+            }
+        }
+    }
+    let croot = try ensure_catalog_root(inout p)
+    let iroot = try BTree.create_empty_tree(inout p)
+    let iid = Pager.alloc_table_id(inout p)
+    let nm_cp = try bytes_clone(read name) else DbError.Oom
+    let im = IndexMeta { index_id: iid, name: nm_cp, table_id: table_id, col_idx: col_idx, is_unique: is_unique, root_page: iroot }
+    let enc = try encode_index_meta(read im)
+    let new_croot = try BTree.put_key(inout p, croot, 0 -% iid, read enc, true)
+    Pager.set_catalog_root(inout p, new_croot)
+    return ok(im)
+}
+
+pub fn update_index_meta(p: inout Pager, im: read IndexMeta) -> Result(Unit, DbError) with Files {
+    let croot = Pager.catalog_root(read p)
+    if croot == 0 {
+        return err(DbError.NotFound)
+    }
+    let enc = try encode_index_meta(read im)
+    let new_croot = try BTree.put_key(inout p, croot, 0 -% im.index_id, read enc, false)
+    Pager.set_catalog_root(inout p, new_croot)
+    return ok(())
+}
+
+pub fn drop_index[r](p: inout Pager, name: Slice(r), if_exists: Bool) -> Result(Unit, DbError) with Files {
+    match find_index(inout p, name) {
+        ok(im) => {
+            let croot = Pager.catalog_root(read p)
+            _ = try BTree.delete_key(inout p, croot, 0 -% im.index_id)
+            return ok(())
+        }
+        err(e) => {
+            if if_exists and Eq.eq(read e, read DbError.NotFound) {
+                return ok(())
+            }
+            return err(e)
+        }
+    }
 }
 
 fn name_eq_ci[r](a: read Bytes, b: Slice(r)) -> Bool {
@@ -229,8 +400,18 @@ pub fn update_table_meta(p: inout Pager, tm: read TableMeta) -> Result(Unit, DbE
 pub fn drop_table[r](p: inout Pager, name: Slice(r), if_exists: Bool) -> Result(Unit, DbError) with Files {
     match find_table(inout p, name) {
         ok(tm) => {
-            let croot = Pager.catalog_root(read p)
-            _ = try BTree.delete_key(inout p, croot, tm.table_id)
+            with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
+                try list_table_indexes(inout p, tm.table_id, inout idxs)
+                let croot = Pager.catalog_root(read p)
+                let n = list_len(read idxs)
+                var i = 0
+                while i < n {
+                    let im = try list_get(read idxs, i) else DbError.Oom
+                    _ = try BTree.delete_key(inout p, croot, 0 -% im.index_id)
+                    i = i +% 1
+                }
+                _ = try BTree.delete_key(inout p, croot, tm.table_id)
+            } close list_free(take idxs)
             return ok(())
         }
         err(e) => {

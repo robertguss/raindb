@@ -6,6 +6,7 @@ import Types
 import Pager
 import BTree
 import Catalog
+import SecIndex
 import SqlLex
 import SqlParse
 
@@ -673,6 +674,133 @@ fn detect_pk_point_lookup(
     return err(DbError.NotFound)
 }
 
+struct SecLookup {
+    im: IndexMeta,
+    probe: SqlVal
+}
+
+fn eval_const_expr(nd: read ExprNode, params: read List(SqlVal)) -> Result(SqlVal, DbError) {
+    if nd.kind == EX_INT {
+        return ok(Types.val_int(nd.i))
+    }
+    if nd.kind == EX_FLOAT {
+        return ok(Types.val_float(nd.f))
+    }
+    if nd.kind == EX_STR {
+        let cp = try bytes_clone(read nd.s) else DbError.Oom
+        return ok(Types.val_text(take cp))
+    }
+    if nd.kind == EX_BOOL {
+        return ok(Types.val_bool(nd.b))
+    }
+    if nd.kind == EX_PARAM {
+        let pidx = nd.i -% 1
+        if pidx >= 0 and pidx < list_len(read params) {
+            let pv = try list_get(read params, pidx) else DbError.NotFound
+            return Types.clone_val(read pv)
+        }
+    }
+    return err(DbError.NotFound)
+}
+
+fn find_sec_eq_rec(
+    exprs: read List(ExprNode),
+    eid: Int,
+    cols: read List(ColDef),
+    idxs: read List(IndexMeta),
+    params: read List(SqlVal),
+    depth: Int
+) -> Result(SecLookup, DbError) {
+    if depth >= 32 or eid < 0 or eid >= list_len(read exprs) {
+        return err(DbError.NotFound)
+    }
+    let nd = try list_get(read exprs, eid) else DbError.NotFound
+    if nd.kind == EX_BINARY and nd.op == OP_AND {
+        match find_sec_eq_rec(read exprs, nd.left, read cols, read idxs, read params, depth +% 1) {
+            ok(sl) => {
+                return ok(sl)
+            }
+            err(_) => {
+                return find_sec_eq_rec(read exprs, nd.right, read cols, read idxs, read params, depth +% 1)
+            }
+        }
+    }
+    if nd.kind != EX_BINARY or nd.op != OP_EQ {
+        return err(DbError.NotFound)
+    }
+    let ln = try list_get(read exprs, nd.left) else DbError.NotFound
+    let rn = try list_get(read exprs, nd.right) else DbError.NotFound
+    var col_idx = -1
+    var probe = Types.val_null()
+    var got = false
+    if ln.kind == EX_COL {
+        let lsl = try bytes_slice(read ln.s, 0, bytes_len(read ln.s)) else DbError.NotFound
+        col_idx = Catalog.find_col_idx(read cols, lsl)
+        if col_idx >= 0 {
+            match eval_const_expr(read rn, read params) {
+                ok(v) => {
+                    probe = v
+                    got = true
+                }
+                err(_) => {
+                }
+            }
+        }
+    }
+    if not got and rn.kind == EX_COL {
+        let rsl = try bytes_slice(read rn.s, 0, bytes_len(read rn.s)) else DbError.NotFound
+        col_idx = Catalog.find_col_idx(read cols, rsl)
+        if col_idx >= 0 {
+            match eval_const_expr(read ln, read params) {
+                ok(v) => {
+                    probe = v
+                    got = true
+                }
+                err(_) => {
+                }
+            }
+        }
+    }
+    if not got or col_idx < 0 or col_idx >= list_len(read cols) {
+        return err(DbError.NotFound)
+    }
+    let cd = try list_get(read cols, col_idx) else DbError.NotFound
+    let coerced = try coerce_val(read probe, cd.col_type, false)
+    if coerced.tag == VAL_NULL {
+        return err(DbError.NotFound)
+    }
+    let in_n = list_len(read idxs)
+    var i = 0
+    while i < in_n {
+        let im = try list_get(read idxs, i) else DbError.NotFound
+        if im.col_idx == col_idx {
+            return ok(SecLookup { im: im, probe: coerced })
+        }
+        i = i +% 1
+    }
+    return err(DbError.NotFound)
+}
+
+fn detect_sec_index_lookup(
+    p: inout Pager,
+    tm: read TableMeta,
+    cols: read List(ColDef),
+    exprs: read List(ExprNode),
+    where_root: Int,
+    params: read List(SqlVal)
+) -> Result(SecLookup, DbError) with Files {
+    if where_root < 0 {
+        return err(DbError.NotFound)
+    }
+    with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
+        try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
+        if list_len(read idxs) == 0 {
+            return err(DbError.NotFound)
+        }
+        return find_sec_eq_rec(read exprs, where_root, read cols, read idxs, read params, 0)
+    } close list_free(take idxs)
+}
+
 fn fetch_candidate_rows(
     p: inout Pager,
     tm: read TableMeta,
@@ -698,8 +826,34 @@ fn fetch_candidate_rows(
             return ok(true)
         }
         err(_) => {
-            try BTree.scan_all(inout p, tm.root_page, inout out)
-            return ok(false)
+            match detect_sec_index_lookup(inout p, read tm, read cols, read exprs, where_root, read params) {
+                ok(slk) => {
+                    with var pks = try list_new(Int, 16) else DbError.Oom {
+                        try SecIndex.lookup_pks(inout p, read slk.im, read slk.probe, inout pks)
+                        let pn = list_len(read pks)
+                        var i = 0
+                        while i < pn {
+                            let pk = try list_get(read pks, i) else DbError.Oom
+                            match BTree.get_key(inout p, tm.root_page, pk) {
+                                ok(payload) => {
+                                    _ = try list_push(inout out, KvEntry { key: pk, val: payload }) else DbError.Oom
+                                }
+                                err(e) => {
+                                    if not Eq.eq(read e, read DbError.NotFound) {
+                                        return err(e)
+                                    }
+                                }
+                            }
+                            i = i +% 1
+                        }
+                    } close list_free(take pks)
+                    return ok(true)
+                }
+                err(_) => {
+                    try BTree.scan_all(inout p, tm.root_page, inout out)
+                    return ok(false)
+                }
+            }
         }
     }
 }
@@ -1052,10 +1206,20 @@ fn exec_explain(p: inout Pager, m: read StmtMeta, exprs: read List(ExprNode), pa
                         try buf_append_bytes(inout plan, ")") else DbError.Oom
                     }
                     err(_) => {
-                        try buf_append_bytes(inout plan, "SeqScan on ") else DbError.Oom
-                        try buf_append_bytes(inout plan, read tm.name) else DbError.Oom
-                        if m.where_root >= 0 {
-                            try buf_append_bytes(inout plan, " -> Filter") else DbError.Oom
+                        match detect_sec_index_lookup(inout p, read tm, read cols, read exprs, m.where_root, read params) {
+                            ok(slk) => {
+                                try buf_append_bytes(inout plan, "IndexScan on ") else DbError.Oom
+                                try buf_append_bytes(inout plan, read tm.name) else DbError.Oom
+                                try buf_append_bytes(inout plan, " using ") else DbError.Oom
+                                try buf_append_bytes(inout plan, read slk.im.name) else DbError.Oom
+                            }
+                            err(_) => {
+                                try buf_append_bytes(inout plan, "SeqScan on ") else DbError.Oom
+                                try buf_append_bytes(inout plan, read tm.name) else DbError.Oom
+                                if m.where_root >= 0 {
+                                    try buf_append_bytes(inout plan, " -> Filter") else DbError.Oom
+                                }
+                            }
                         }
                     }
                 }
@@ -1171,6 +1335,19 @@ fn exec_insert_inner(
                         }
                         let enc = try BTree.encode_row(read row)
                         tm.root_page = try BTree.put_key(inout p, tm.root_page, row_key, read enc, reject_dup)
+                        with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
+                            try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
+                            let in_n = list_len(read idxs)
+                            var ii = 0
+                            while ii < in_n {
+                                var im = try list_get(read idxs, ii) else DbError.Oom
+                                if im.col_idx >= 0 and im.col_idx < list_len(read row) {
+                                    let iv = try list_get(read row, im.col_idx) else DbError.Corrupt
+                                    try SecIndex.insert_entry(inout p, read tm, inout im, read iv, row_key)
+                                }
+                                ii = ii +% 1
+                            }
+                        } close list_free(take idxs)
                         inserted = inserted +% 1
                     } close list_free(take row)
                     off = off +% m.insert_width
@@ -1249,6 +1426,23 @@ fn exec_update_inner(
                                 } else {
                                     tm.root_page = try BTree.put_key(inout p, tm.root_page, kv.key, read enc, false)
                                 }
+                                with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
+                                    try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
+                                    let in_n = list_len(read idxs)
+                                    var ii = 0
+                                    while ii < in_n {
+                                        var im = try list_get(read idxs, ii) else DbError.Oom
+                                        if im.col_idx >= 0 and im.col_idx < list_len(read row) {
+                                            let old_v = try list_get(read row, im.col_idx) else DbError.Corrupt
+                                            let new_v = try list_get(read new_row, im.col_idx) else DbError.Corrupt
+                                            if k_changed or Types.val_cmp(read old_v, read new_v) != 0 {
+                                                try SecIndex.delete_entry(inout p, inout im, read old_v, kv.key)
+                                                try SecIndex.insert_entry(inout p, read tm, inout im, read new_v, new_key)
+                                            }
+                                        }
+                                        ii = ii +% 1
+                                    }
+                                } close list_free(take idxs)
                                 updated = updated +% 1
                             } close list_free(take new_row)
                         }
@@ -1285,6 +1479,19 @@ fn exec_delete_inner(
                     try BTree.decode_row(read kv.val, inout row)
                     if try eval_where_true(read exprs, m.where_root, read cols, read row, read params) {
                         if try BTree.delete_key(inout p, tm.root_page, kv.key) {
+                            with var idxs = try list_new(IndexMeta, 8) else DbError.Oom {
+                                try Catalog.list_table_indexes(inout p, tm.table_id, inout idxs)
+                                let in_n = list_len(read idxs)
+                                var ii = 0
+                                while ii < in_n {
+                                    var im = try list_get(read idxs, ii) else DbError.Oom
+                                    if im.col_idx >= 0 and im.col_idx < list_len(read row) {
+                                        let ov = try list_get(read row, im.col_idx) else DbError.Corrupt
+                                        try SecIndex.delete_entry(inout p, inout im, read ov, kv.key)
+                                    }
+                                    ii = ii +% 1
+                                }
+                            } close list_free(take idxs)
                             deleted = deleted +% 1
                         }
                     }
@@ -1313,6 +1520,100 @@ fn exec_show_tables(p: inout Pager, qr: inout QueryResult) -> Result(Unit, DbErr
         qr.has_rows = true
         qr.cmd_tag = try make_tag_count(str_slice("SELECT "), n)
     } close list_free(take all)
+    return ok(())
+}
+
+fn exec_show_indexes(p: inout Pager, qr: inout QueryResult) -> Result(Unit, DbError) with Files {
+    _ = try list_push(inout qr.col_names, "index_name") else DbError.Oom
+    _ = try list_push(inout qr.col_oids, 25) else DbError.Oom
+    _ = try list_push(inout qr.col_names, "table_name") else DbError.Oom
+    _ = try list_push(inout qr.col_oids, 25) else DbError.Oom
+    _ = try list_push(inout qr.col_names, "column_name") else DbError.Oom
+    _ = try list_push(inout qr.col_oids, 25) else DbError.Oom
+    _ = try list_push(inout qr.col_names, "is_unique") else DbError.Oom
+    _ = try list_push(inout qr.col_oids, 16) else DbError.Oom
+    with var idxs = try list_new(IndexMeta, 16) else DbError.Oom {
+        try Catalog.list_indexes(inout p, inout idxs)
+        with var tbls = try list_new(TableMeta, 16) else DbError.Oom {
+            try Catalog.list_tables(inout p, inout tbls)
+            let n = list_len(read idxs)
+            let tn = list_len(read tbls)
+            var i = 0
+            while i < n {
+                let im = try list_get(read idxs, i) else DbError.Oom
+                var tname = ""
+                var cname = ""
+                var j = 0
+                while j < tn {
+                    let tm = try list_get(read tbls, j) else DbError.Oom
+                    if tm.table_id == im.table_id {
+                        tname = try bytes_clone(read tm.name) else DbError.Oom
+                        with var cols = try list_new(ColDef, 8) else DbError.Oom {
+                            try Catalog.decode_cols(read tm, inout cols)
+                            if im.col_idx >= 0 and im.col_idx < list_len(read cols) {
+                                let cd = try list_get(read cols, im.col_idx) else DbError.Oom
+                                cname = cd.name
+                            }
+                        } close list_free(take cols)
+                        break
+                    }
+                    j = j +% 1
+                }
+                _ = try list_push(inout qr.cells, Types.val_text(take im.name)) else DbError.Oom
+                _ = try list_push(inout qr.cells, Types.val_text(take tname)) else DbError.Oom
+                _ = try list_push(inout qr.cells, Types.val_text(take cname)) else DbError.Oom
+                _ = try list_push(inout qr.cells, Types.val_bool(im.is_unique)) else DbError.Oom
+                i = i +% 1
+            }
+            qr.row_count = n
+            qr.has_rows = true
+            qr.cmd_tag = try make_tag_count(str_slice("SELECT "), n)
+        } close list_free(take tbls)
+    } close list_free(take idxs)
+    return ok(())
+}
+
+fn exec_create_index_inner(
+    p: inout Pager,
+    m: read StmtMeta,
+    names: read List(Bytes),
+    qr: inout QueryResult
+) -> Result(Unit, DbError) with Files {
+    if list_len(read names) < 1 {
+        return err(DbError.Syntax)
+    }
+    let tsl = try bytes_slice(read m.table_name, 0, bytes_len(read m.table_name)) else DbError.NotFound
+    let tm = try Catalog.find_table(inout p, tsl)
+    with var cols = try list_new(ColDef, 8) else DbError.Oom {
+        try Catalog.decode_cols(read tm, inout cols)
+        let cn = try list_get(read names, 0) else DbError.Syntax
+        let csl = try bytes_slice(read cn, 0, bytes_len(read cn)) else DbError.NotFound
+        let cidx = Catalog.find_col_idx(read cols, csl)
+        if cidx < 0 {
+            return err(DbError.NotFound)
+        }
+        let isl = try bytes_slice(read m.index_name, 0, bytes_len(read m.index_name)) else DbError.Oom
+        var existed = false
+        match Catalog.find_index(inout p, isl) {
+            ok(_) => {
+                if m.if_flag {
+                    existed = true
+                } else {
+                    return err(DbError.DuplicateKey)
+                }
+            }
+            err(e) => {
+                if not Eq.eq(read e, read DbError.NotFound) {
+                    return err(e)
+                }
+            }
+        }
+        if not existed {
+            var im = try Catalog.create_index(inout p, read m.index_name, tm.table_id, cidx, m.is_unique, false)
+            try SecIndex.backfill_index(inout p, read tm, inout im)
+        }
+        qr.cmd_tag = "CREATE INDEX"
+    } close list_free(take cols)
     return ok(())
 }
 
@@ -1345,6 +1646,21 @@ fn exec_mutating(
         match Catalog.drop_table(inout p, tsl, m.if_flag) {
             ok(_) => {
                 qr.cmd_tag = "DROP TABLE"
+            }
+            err(e) => {
+                res = err(e)
+            }
+        }
+    } else if m.kind == STMT_CREATE_INDEX {
+        with var names = try list_new(Bytes, 4) else DbError.Oom {
+            try SqlParse.stmt_names_copy(read st, inout names)
+            res = exec_create_index_inner(inout p, read m, read names, inout qr)
+        } close list_free(take names)
+    } else if m.kind == STMT_DROP_INDEX {
+        let isl = try bytes_slice(read m.index_name, 0, bytes_len(read m.index_name)) else DbError.NotFound
+        match Catalog.drop_index(inout p, isl, m.if_flag) {
+            ok(_) => {
+                qr.cmd_tag = "DROP INDEX"
             }
             err(e) => {
                 res = err(e)
@@ -1460,6 +1776,9 @@ fn exec_stmt_into(
     if m.kind == STMT_SHOW_TABLES {
         return exec_show_tables(inout p, inout qr)
     }
+    if m.kind == STMT_SHOW_INDEXES {
+        return exec_show_indexes(inout p, inout qr)
+    }
     if m.kind == STMT_SELECT {
         with var names = try list_new(Bytes, 8) else DbError.Oom {
             with var exprs = try list_new(ExprNode, 16) else DbError.Oom {
@@ -1519,6 +1838,18 @@ fn describe_stmt_into(
     if m.kind == STMT_SHOW_TABLES {
         _ = try list_push(inout qr.col_names, "table_name") else DbError.Oom
         _ = try list_push(inout qr.col_oids, 25) else DbError.Oom
+        qr.has_rows = true
+        return ok(())
+    }
+    if m.kind == STMT_SHOW_INDEXES {
+        _ = try list_push(inout qr.col_names, "index_name") else DbError.Oom
+        _ = try list_push(inout qr.col_oids, 25) else DbError.Oom
+        _ = try list_push(inout qr.col_names, "table_name") else DbError.Oom
+        _ = try list_push(inout qr.col_oids, 25) else DbError.Oom
+        _ = try list_push(inout qr.col_names, "column_name") else DbError.Oom
+        _ = try list_push(inout qr.col_oids, 25) else DbError.Oom
+        _ = try list_push(inout qr.col_names, "is_unique") else DbError.Oom
+        _ = try list_push(inout qr.col_oids, 16) else DbError.Oom
         qr.has_rows = true
         return ok(())
     }
