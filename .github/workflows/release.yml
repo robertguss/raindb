@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v0.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Pre-1.0 release tag to publish (e.g. v0.1.0; defaults to github.ref_name)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  verify_tag:
+    name: Verify pre-1.0 tag
+    if: startsWith(github.ref, 'refs/tags/v0.') || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Verify pre-1.0 tag matches rain.toml version
+        id: check
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          python3 -B - "$TAG" <<'PY'
+          import pathlib, re, sys
+
+          tag = sys.argv[1]
+          if not re.fullmatch(r"v0\.\d+\.\d+(-[a-z0-9.]+)?", tag):
+              raise SystemExit(f"refusing non-pre-1.0 tag: {tag}")
+          want = tag[1:]
+          src = pathlib.Path("rain.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', src, re.MULTILINE)
+          if not m or m.group(1) != want:
+              got = m.group(1) if m else "<missing>"
+              raise SystemExit(f"rain.toml version={got!r} != tag {want!r}")
+          print(f"VERIFIED {tag} == rain.toml {want}")
+          PY
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Build release tarball (${{ matrix.target }})
+    needs: [verify_tag]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-linux
+          - os: macos-latest
+            target: aarch64-macos
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify_tag.outputs.tag }}
+
+      - name: Install clang on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang python3
+
+      - name: Install Rain v0.9.1 toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          RAIN_VER="v0.9.1"
+          URL="https://github.com/robertguss/rain/releases/download/${RAIN_VER}/rain-${RAIN_VER}-${TARGET}.tar.gz"
+          curl -fsSL "$URL" -o /tmp/rain.tar.gz
+          tar -C /tmp -xzf /tmp/rain.tar.gz
+          echo "/tmp/rain-${RAIN_VER}-${TARGET}/bin" >> "$GITHUB_PATH"
+          "/tmp/rain-${RAIN_VER}-${TARGET}/bin/rain" version
+
+      - name: Verify formatting, tests, VOPR, and package binary
+        env:
+          TAG: ${{ needs.verify_tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          export RAIN_CACHE_DIR="/tmp/rain-cache"
+          rain format --check --forbid-comments src/
+          RAIN_CHECK_LEAKS=1 UBSAN_OPTIONS=halt_on_error=1 rain test --sanitize
+          RAIN_CHECK_LEAKS=1 UBSAN_OPTIONS=halt_on_error=1 rain sim --jobs 4 --seeds 50 --faults files,clock,oom,sched,crash --rate 1 --sanitize --json src/sim_vopr.rain
+
+          STAGE="/tmp/raindb-${TAG}-${TARGET}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          rain build --release -o "$STAGE/raindb"
+          cp README.md LICENSE "$STAGE/"
+          "$STAGE/raindb" --version | grep -F "raindb ${TAG#v}"
+
+          ARCHIVE="/tmp/raindb-${TAG}-${TARGET}.tar.gz"
+          tar -C "$STAGE" -czf "$ARCHIVE" raindb README.md LICENSE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.target }}
+          path: /tmp/raindb-${{ needs.verify_tag.outputs.tag }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify_tag, package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd /tmp/release-assets
+          sha256sum raindb-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify_tag.outputs.tag }}
+          name: raindb ${{ needs.verify_tag.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            /tmp/release-assets/raindb-*.tar.gz
+            /tmp/release-assets/SHA256SUMS.txt

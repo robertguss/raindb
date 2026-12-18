@@ -14,7 +14,14 @@ fn main_inner() -> Int with Net, Files, Signal, Stdio, Env {
     while i < argc {
         match args_get(i) {
             ok(arg) => {
-                if bytes_eq(read arg, "--host") and i +% 1 < argc {
+                if bytes_eq(read arg, "--version") or bytes_eq(read arg, "-V") {
+                    _ = stdio_write("raindb 0.1.0 (Rain 0.9.1)")
+                    return 0
+                } else if bytes_eq(read arg, "--help") or bytes_eq(read arg, "-h") {
+                    _ = stdio_write("raindb 0.1.0 - PostgreSQL-wire SQL database in pure Rain")
+                    _ = stdio_write("usage: raindb [--host <ip>] [--port <u16>] [--db <path>] [--checkpoint-frames <n>] [--version]")
+                    return 0
+                } else if bytes_eq(read arg, "--host") and i +% 1 < argc {
                     match args_get(i +% 1) {
                         ok(v) => {
                             host = v
