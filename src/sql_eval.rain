@@ -2387,6 +2387,14 @@ fn exec_stmt_into(
         qr.cmd_tag = "SET"
         return ok(())
     }
+    if m.kind == STMT_DEALLOCATE {
+        if m.if_flag {
+            qr.cmd_tag = "DEALLOCATE ALL"
+        } else {
+            qr.cmd_tag = "DEALLOCATE"
+        }
+        return ok(())
+    }
     if m.kind == STMT_SHOW_TABLES {
         return exec_show_tables(inout p, inout qr)
     }

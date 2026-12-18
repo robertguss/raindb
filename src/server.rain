@@ -52,6 +52,7 @@ struct DbMail {
     req: DbReq,
     rep: DbRep,
     txn_owner: Int,
+    worker_busy: Bool,
     next_cid: Int
 }
 
@@ -152,6 +153,17 @@ fn err_msg_for(e: read DbError) -> Slice(static) {
     }
 }
 
+fn deallocate_client_stmt(eng: inout DbEngine, cid: Int, is_all: Bool, name: read Bytes) -> Unit {
+    if is_all {
+        cleanup_client_ext(inout eng, cid)
+    } else {
+        let idx = find_prep_idx(read eng.prep_stmts, cid, read name)
+        if idx >= 0 {
+            _ = list_set(inout eng.prep_stmts, idx, PrepStmt { cid: -1, name: "", sql: "", oids_blob: "" })
+        }
+    }
+}
+
 fn run_sql_string(eng: inout DbEngine, cid: Int, sql: read Bytes, out: inout ByteBuf) -> Result(Unit, DbError) with Files {
     let sl = try bytes_slice(read sql, 0, bytes_len(read sql)) else DbError.Oom
     with var toks = try list_new(SqlToken, 32) else DbError.Oom {
@@ -179,6 +191,9 @@ fn run_sql_string(eng: inout DbEngine, cid: Int, sql: read Bytes, out: inout Byt
                                     var in_txn = eng.txn_owner == cid
                                     match SqlEval.exec_stmt(inout eng.pager, read st, inout in_txn) {
                                         ok(qr_in) => {
+                                            if meta.kind == STMT_DEALLOCATE {
+                                                deallocate_client_stmt(inout eng, cid, meta.if_flag, read meta.index_name)
+                                            }
                                             with qr = qr_in {
                                                 try PgWire.write_query_result(inout out, read qr)
                                             } close SqlEval.free_result(take qr)
@@ -730,6 +745,7 @@ fn db_worker(
                 }
                 let r = mail_c.req
                 mail_c.req = empty_req()
+                mail_c.worker_busy = true
                 yield WorkerTake { stop: false, cid: r.cid, started: r.started, disconnect: r.disconnect, rx_data: r.rx_data }
             }
             if job.stop {
@@ -744,6 +760,7 @@ fn db_worker(
                 let next_owner = eng.txn_owner
                 when (inout mail_c) {
                     mail_c.txn_owner = next_owner
+                    mail_c.worker_busy = false
                     mail_c.rep = DbRep { ready: true, cid: job.cid, reply: "", consumed: 0, started: job.started, want_close: true }
                 }
             } else {
@@ -758,6 +775,7 @@ fn db_worker(
                 let next_owner = eng.txn_owner
                 when (inout mail_c) {
                     mail_c.txn_owner = next_owner
+                    mail_c.worker_busy = false
                     mail_c.rep = DbRep { ready: true, cid: job.cid, reply: step.reply, consumed: step.consumed, started: step.started, want_close: step.want_close }
                 }
             }
@@ -801,7 +819,7 @@ fn submit_and_wait(
         if stop_c {
             yield false
         }
-        if mail_c.req.active {
+        if mail_c.req.active or mail_c.worker_busy or mail_c.rep.ready {
             retry
         }
         if not disconnect and mail_c.txn_owner != 0 and mail_c.txn_owner != cid {
@@ -951,7 +969,7 @@ pub fn serve(
     _ = signal_listen(2)
     _ = signal_listen(15)
     let eng = try open_engine(read db_path, cfg)
-    with cown mail_c = (DbMail { req: empty_req(), rep: empty_rep(), txn_owner: 0, next_cid: 1 }) {
+    with cown mail_c = (DbMail { req: empty_req(), rep: empty_rep(), txn_owner: 0, worker_busy: false, next_cid: 1 }) {
         with cown stop_c = false {
             match tcp_listen_addr(read host, port) {
                 ok(lst_in) => {

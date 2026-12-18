@@ -53,6 +53,7 @@ pub const STMT_SET: Int = 11
 pub const STMT_CREATE_INDEX: Int = 12
 pub const STMT_DROP_INDEX: Int = 13
 pub const STMT_SHOW_INDEXES: Int = 14
+pub const STMT_DEALLOCATE: Int = 15
 pub const JOIN_INNER: Int = 1
 pub const JOIN_LEFT: Int = 2
 
@@ -1094,6 +1095,20 @@ fn parse_stmt_body(toks: read List(SqlToken), pos: inout Int, st: inout ParsedSt
         }
         try expect_kw(read toks, inout pos, str_slice("TABLES"))
         st.kind = STMT_SHOW_TABLES
+        return ok(())
+    }
+    if try is_kw_at(read toks, pos, str_slice("DEALLOCATE")) {
+        pos = pos +% 1
+        if try is_kw_at(read toks, pos, str_slice("PREPARE")) {
+            pos = pos +% 1
+        }
+        if try is_kw_at(read toks, pos, str_slice("ALL")) {
+            pos = pos +% 1
+            st.if_flag = true
+        } else {
+            st.index_name = try expect_ident(read toks, inout pos)
+        }
+        st.kind = STMT_DEALLOCATE
         return ok(())
     }
     if try is_kw_at(read toks, pos, str_slice("SET")) {
