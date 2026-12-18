@@ -53,6 +53,15 @@ pub const STMT_SET: Int = 11
 pub const STMT_CREATE_INDEX: Int = 12
 pub const STMT_DROP_INDEX: Int = 13
 pub const STMT_SHOW_INDEXES: Int = 14
+pub const JOIN_INNER: Int = 1
+pub const JOIN_LEFT: Int = 2
+
+pub struct JoinClause {
+    join_type: Int,
+    table_name: Bytes,
+    alias: Bytes,
+    on_root: Int
+}
 
 pub struct ExprNode {
     kind: Int,
@@ -70,6 +79,7 @@ pub linear struct ParsedStmt {
     is_explain: Bool,
     if_flag: Bool,
     table_name: Bytes,
+    table_alias: Bytes,
     has_from: Bool,
     select_star: Bool,
     cols: List(ColDef),
@@ -79,6 +89,9 @@ pub linear struct ParsedStmt {
     insert_roots: List(Int),
     insert_width: Int,
     update_roots: List(Int),
+    joins: List(JoinClause),
+    group_roots: List(Int),
+    having_root: Int,
     where_root: Int,
     has_order: Bool,
     order_col: Bytes,
@@ -92,6 +105,44 @@ pub linear struct ParsedStmt {
     is_unique: Bool
 }
 
+fn new_parsed_stmt_end(
+    cols: take List(ColDef),
+    names: take List(Bytes),
+    exprs: take List(ExprNode),
+    pr: take List(Int),
+    ir: take List(Int),
+    ur: take List(Int)
+) -> Result(ParsedStmt, DbError) {
+    match list_new(JoinClause, 4) {
+        ok(jn) => {
+            match list_new(Int, 4) {
+                ok(gr) => {
+                    return ok(ParsedStmt { kind: STMT_EMPTY, is_explain: false, if_flag: false, table_name: "", table_alias: "", has_from: false, select_star: false, cols: cols, names: names, exprs: exprs, proj_roots: pr, insert_roots: ir, insert_width: 0, update_roots: ur, joins: jn, group_roots: gr, having_root: -1, where_root: -1, has_order: false, order_col: "", order_desc: false, has_limit: false, limit_n: 0, has_offset: false, offset_n: 0, max_param: 0, index_name: "", is_unique: false })
+                }
+                err(_) => {
+                    list_free(take cols)
+                    list_free(take names)
+                    list_free(take exprs)
+                    list_free(take pr)
+                    list_free(take ir)
+                    list_free(take ur)
+                    list_free(take jn)
+                    return err(DbError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            list_free(take cols)
+            list_free(take names)
+            list_free(take exprs)
+            list_free(take pr)
+            list_free(take ir)
+            list_free(take ur)
+            return err(DbError.Oom)
+        }
+    }
+}
+
 fn new_parsed_stmt_tail(
     cols: take List(ColDef),
     names: take List(Bytes),
@@ -103,7 +154,7 @@ fn new_parsed_stmt_tail(
                 ok(ir) => {
                     match list_new(Int, 8) {
                         ok(ur) => {
-                            return ok(ParsedStmt { kind: STMT_EMPTY, is_explain: false, if_flag: false, table_name: "", has_from: false, select_star: false, cols: cols, names: names, exprs: exprs, proj_roots: pr, insert_roots: ir, insert_width: 0, update_roots: ur, where_root: -1, has_order: false, order_col: "", order_desc: false, has_limit: false, limit_n: 0, has_offset: false, offset_n: 0, max_param: 0, index_name: "", is_unique: false })
+                            return new_parsed_stmt_end(take cols, take names, take exprs, take pr, take ir, take ur)
                         }
                         err(_) => {
                             list_free(take cols)
@@ -160,10 +211,14 @@ pub struct StmtMeta {
     is_explain: Bool,
     if_flag: Bool,
     table_name: Bytes,
+    table_alias: Bytes,
     has_from: Bool,
     select_star: Bool,
     insert_width: Int,
     where_root: Int,
+    having_root: Int,
+    has_joins: Bool,
+    has_group_by: Bool,
     has_order: Bool,
     order_col: Bytes,
     order_desc: Bool,
@@ -178,9 +233,22 @@ pub struct StmtMeta {
 
 pub fn stmt_meta(st: read ParsedStmt) -> Result(StmtMeta, DbError) {
     let tn = try bytes_clone(read st.table_name) else DbError.Oom
+    let ta = try bytes_clone(read st.table_alias) else DbError.Oom
     let oc = try bytes_clone(read st.order_col) else DbError.Oom
     let iname = try bytes_clone(read st.index_name) else DbError.Oom
-    return ok(StmtMeta { kind: st.kind, is_explain: st.is_explain, if_flag: st.if_flag, table_name: tn, has_from: st.has_from, select_star: st.select_star, insert_width: st.insert_width, where_root: st.where_root, has_order: st.has_order, order_col: oc, order_desc: st.order_desc, has_limit: st.has_limit, limit_n: st.limit_n, has_offset: st.has_offset, offset_n: st.offset_n, max_param: st.max_param, index_name: iname, is_unique: st.is_unique })
+    return ok(StmtMeta { kind: st.kind, is_explain: st.is_explain, if_flag: st.if_flag, table_name: tn, table_alias: ta, has_from: st.has_from, select_star: st.select_star, insert_width: st.insert_width, where_root: st.where_root, having_root: st.having_root, has_joins: list_len(read st.joins) > 0, has_group_by: list_len(read st.group_roots) > 0, has_order: st.has_order, order_col: oc, order_desc: st.order_desc, has_limit: st.has_limit, limit_n: st.limit_n, has_offset: st.has_offset, offset_n: st.offset_n, max_param: st.max_param, index_name: iname, is_unique: st.is_unique })
+}
+
+pub fn stmt_joins_copy(st: read ParsedStmt, out: inout List(JoinClause)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    let n = list_len(read st.joins)
+    var i = 0
+    while i < n {
+        let jc = try list_get(read st.joins, i) else DbError.Oom
+        _ = try list_push(inout out, jc) else DbError.Oom
+        i = i +% 1
+    }
+    return ok(())
 }
 
 pub fn stmt_cols_copy(st: read ParsedStmt, out: inout List(ColDef)) -> Result(Unit, DbError) {
@@ -237,11 +305,19 @@ pub fn stmt_ints_copy(st: read ParsedStmt, which: Int, out: inout List(Int)) -> 
             _ = try list_push(inout out, v) else DbError.Oom
             i = i +% 1
         }
-    } else {
+    } else if which == 2 {
         let n = list_len(read st.update_roots)
         var i = 0
         while i < n {
             let v = try list_get(read st.update_roots, i) else DbError.Oom
+            _ = try list_push(inout out, v) else DbError.Oom
+            i = i +% 1
+        }
+    } else {
+        let n = list_len(read st.group_roots)
+        var i = 0
+        while i < n {
+            let v = try list_get(read st.group_roots, i) else DbError.Oom
             _ = try list_push(inout out, v) else DbError.Oom
             i = i +% 1
         }
@@ -250,13 +326,15 @@ pub fn stmt_ints_copy(st: read ParsedStmt, which: Int, out: inout List(Int)) -> 
 }
 
 pub fn free_parsed_stmt(st: take ParsedStmt) -> Unit {
-    let ParsedStmt { kind: _, is_explain: _, if_flag: _, table_name: _, has_from: _, select_star: _, cols: c, names: n, exprs: e, proj_roots: p, insert_roots: ir, insert_width: _, update_roots: ur, where_root: _, has_order: _, order_col: _, order_desc: _, has_limit: _, limit_n: _, has_offset: _, offset_n: _, max_param: _, index_name: _, is_unique: _ } = st
+    let ParsedStmt { kind: _, is_explain: _, if_flag: _, table_name: _, table_alias: _, has_from: _, select_star: _, cols: c, names: n, exprs: e, proj_roots: p, insert_roots: ir, insert_width: _, update_roots: ur, joins: jn, group_roots: gr, having_root: _, where_root: _, has_order: _, order_col: _, order_desc: _, has_limit: _, limit_n: _, has_offset: _, offset_n: _, max_param: _, index_name: _, is_unique: _ } = st
     list_free(take c)
     list_free(take n)
     list_free(take e)
     list_free(take p)
     list_free(take ir)
     list_free(take ur)
+    list_free(take jn)
+    list_free(take gr)
 }
 
 fn peek(toks: read List(SqlToken), pos: Int) -> Result(SqlToken, DbError) {
@@ -409,7 +487,8 @@ fn parse_primary(
         if try is_kind_at(read toks, pos, TOK_DOT) {
             pos = pos +% 1
             let col = try expect_ident(read toks, inout pos)
-            return push_expr(inout st, ExprNode { kind: EX_COL, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: col, b: false })
+            let qual = try join_dot_name(read t.text, read col)
+            return push_expr(inout st, ExprNode { kind: EX_COL, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: qual, b: false })
         }
         return push_expr(inout st, ExprNode { kind: EX_COL, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: t.text, b: false })
     }
@@ -683,9 +762,69 @@ fn parse_insert(toks: read List(SqlToken), pos: inout Int, st: inout ParsedStmt)
     return ok(())
 }
 
+fn join_dot_name(a: read Bytes, b: read Bytes) -> Result(Bytes, DbError) {
+    with var buf = try buf_new(bytes_len(read a) +% bytes_len(read b) +% 2) else DbError.Oom {
+        try buf_append_bytes(inout buf, read a) else DbError.Oom
+        try buf_push_byte(inout buf, '.') else DbError.Oom
+        try buf_append_bytes(inout buf, read b) else DbError.Oom
+        let sl = try buf_slice(read buf, 0, buf_len(read buf)) else DbError.Oom
+        return map_err(bytes_from_slice(sl), |_| => DbError.Oom)
+    } close buf_free(take buf)
+}
+
+fn is_clause_kw(t: read SqlToken) -> Bool {
+    if SqlLex.tok_is_kw(read t, str_slice("WHERE")) or SqlLex.tok_is_kw(read t, str_slice("JOIN")) {
+        return true
+    }
+    if SqlLex.tok_is_kw(read t, str_slice("INNER")) or SqlLex.tok_is_kw(read t, str_slice("LEFT")) {
+        return true
+    }
+    if SqlLex.tok_is_kw(read t, str_slice("OUTER")) or SqlLex.tok_is_kw(read t, str_slice("ON")) {
+        return true
+    }
+    if SqlLex.tok_is_kw(read t, str_slice("GROUP")) or SqlLex.tok_is_kw(read t, str_slice("HAVING")) {
+        return true
+    }
+    if SqlLex.tok_is_kw(read t, str_slice("ORDER")) or SqlLex.tok_is_kw(read t, str_slice("LIMIT")) {
+        return true
+    }
+    if SqlLex.tok_is_kw(read t, str_slice("OFFSET")) or SqlLex.tok_is_kw(read t, str_slice("SET")) {
+        return true
+    }
+    return false
+}
+
+fn parse_opt_alias(toks: read List(SqlToken), pos: inout Int) -> Result(Bytes, DbError) {
+    if try is_kw_at(read toks, pos, str_slice("AS")) {
+        pos = pos +% 1
+        return expect_ident(read toks, inout pos)
+    }
+    let t = try peek(read toks, pos)
+    if t.kind == TOK_IDENT and not is_clause_kw(read t) {
+        pos = pos +% 1
+        return ok(t.text)
+    }
+    return ok("")
+}
+
 fn default_proj_label(st: read ParsedStmt, eid: Int, idx: Int) -> Result(Bytes, DbError) {
     let nd = try list_get(read st.exprs, eid) else DbError.Oom
-    if nd.kind == EX_COL or nd.kind == EX_AGG or nd.kind == EX_FN {
+    if nd.kind == EX_COL {
+        let sl = try bytes_slice(read nd.s, 0, bytes_len(read nd.s)) else DbError.Oom
+        let n = slice_len(sl)
+        var i = 0
+        while i < n {
+            if sl[i] == '.' {
+                let start = i +% 1
+                if start >= 0 and start <= n {
+                    return map_err(bytes_from_slice(sl[start .. n]), |_| => DbError.Oom)
+                }
+            }
+            i = i +% 1
+        }
+        return map_err(bytes_clone(read nd.s), |_| => DbError.Oom)
+    }
+    if nd.kind == EX_AGG or nd.kind == EX_FN {
         return map_err(bytes_clone(read nd.s), |_| => DbError.Oom)
     }
     with var b = try buf_new(16) else DbError.Oom {
@@ -725,16 +864,66 @@ fn parse_select(toks: read List(SqlToken), pos: inout Int, st: inout ParsedStmt)
         pos = pos +% 1
         st.has_from = true
         st.table_name = try expect_ident(read toks, inout pos)
+        st.table_alias = try parse_opt_alias(read toks, inout pos)
+        while true {
+            var jtype = 0
+            if try is_kw_at(read toks, pos, str_slice("JOIN")) {
+                pos = pos +% 1
+                jtype = JOIN_INNER
+            } else if try is_kw_at(read toks, pos, str_slice("INNER")) {
+                pos = pos +% 1
+                try expect_kw(read toks, inout pos, str_slice("JOIN"))
+                jtype = JOIN_INNER
+            } else if try is_kw_at(read toks, pos, str_slice("LEFT")) {
+                pos = pos +% 1
+                if try is_kw_at(read toks, pos, str_slice("OUTER")) {
+                    pos = pos +% 1
+                }
+                try expect_kw(read toks, inout pos, str_slice("JOIN"))
+                jtype = JOIN_LEFT
+            } else {
+                break
+            }
+            let jtbl = try expect_ident(read toks, inout pos)
+            let jalias = try parse_opt_alias(read toks, inout pos)
+            try expect_kw(read toks, inout pos, str_slice("ON"))
+            let on_root = try parse_or(read toks, inout pos, inout st, 0)
+            _ = try list_push(inout st.joins, JoinClause { join_type: jtype, table_name: jtbl, alias: jalias, on_root: on_root }) else DbError.Oom
+        }
     }
     if try is_kw_at(read toks, pos, str_slice("WHERE")) {
         pos = pos +% 1
         st.where_root = try parse_or(read toks, inout pos, inout st, 0)
     }
+    if try is_kw_at(read toks, pos, str_slice("GROUP")) {
+        pos = pos +% 1
+        try expect_kw(read toks, inout pos, str_slice("BY"))
+        while true {
+            let gid = try parse_or(read toks, inout pos, inout st, 0)
+            _ = try list_push(inout st.group_roots, gid) else DbError.Oom
+            if try is_kind_at(read toks, pos, TOK_COMMA) {
+                pos = pos +% 1
+            } else {
+                break
+            }
+        }
+    }
+    if try is_kw_at(read toks, pos, str_slice("HAVING")) {
+        pos = pos +% 1
+        st.having_root = try parse_or(read toks, inout pos, inout st, 0)
+    }
     if try is_kw_at(read toks, pos, str_slice("ORDER")) {
         pos = pos +% 1
         try expect_kw(read toks, inout pos, str_slice("BY"))
         st.has_order = true
-        st.order_col = try expect_ident(read toks, inout pos)
+        let oc1 = try expect_ident(read toks, inout pos)
+        if try is_kind_at(read toks, pos, TOK_DOT) {
+            pos = pos +% 1
+            let oc2 = try expect_ident(read toks, inout pos)
+            st.order_col = try join_dot_name(read oc1, read oc2)
+        } else {
+            st.order_col = oc1
+        }
         if try is_kw_at(read toks, pos, str_slice("DESC")) {
             pos = pos +% 1
             st.order_desc = true
