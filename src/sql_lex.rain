@@ -24,6 +24,7 @@ pub const TOK_MINUS: Int = 18
 pub const TOK_SLASH: Int = 19
 pub const TOK_PERCENT: Int = 20
 pub const TOK_EOF: Int = 21
+pub const TOK_PARAM: Int = 22
 
 pub struct SqlToken {
     kind: Int,
@@ -171,6 +172,22 @@ pub fn tokenize[r](sql: Slice(r), out: inout List(SqlToken)) -> Result(Unit, DbE
                 let iv = try slice_parse_int(num_sl) else DbError.Syntax
                 _ = try list_push(inout out, SqlToken { kind: TOK_INT, text: txt, i: iv, f: 0.0 }) else DbError.Oom
             }
+        } else if c == '$' and is_digit(peek_byte(sql, i +% 1)) {
+            i = i +% 1
+            let start = i
+            while i < n and is_digit(sql[i]) {
+                i = i +% 1
+            }
+            if start < 0 or i <= start or i > n {
+                return err(DbError.Syntax)
+            }
+            let num_sl = sql[start .. i]
+            let idx = try slice_parse_int(num_sl) else DbError.Syntax
+            if idx <= 0 or idx > 65535 {
+                return err(DbError.Syntax)
+            }
+            let txt = try bytes_from_slice(num_sl) else DbError.Oom
+            _ = try list_push(inout out, SqlToken { kind: TOK_PARAM, text: txt, i: idx, f: 0.0 }) else DbError.Oom
         } else if c == '*' {
             _ = try list_push(inout out, SqlToken { kind: TOK_STAR, text: "*", i: 0, f: 0.0 }) else DbError.Oom
             i = i +% 1
@@ -236,7 +253,7 @@ pub fn tokenize[r](sql: Slice(r), out: inout List(SqlToken)) -> Result(Unit, DbE
 
 test "sql lexer tokenizes strings, numbers, comments, and operators" {
     with var toks = try list_new(SqlToken, 16) else 1 {
-        try tokenize(str_slice("SELECT id, 'it''s', 3.5 >= 2 FROM t; -- done"), inout toks) else 2
+        try tokenize(str_slice("SELECT id, 'it''s', 3.5 >= $1 FROM t; -- done"), inout toks) else 2
         expect_eq(list_len(read toks), 12)
         let t0 = try list_get(read toks, 0) else 3
         expect(tok_is_kw(read t0, str_slice("SELECT")))
@@ -247,5 +264,8 @@ test "sql lexer tokenizes strings, numbers, comments, and operators" {
         expect_eq(t5.kind, TOK_FLOAT)
         let t6 = try list_get(read toks, 6) else 6
         expect_eq(t6.kind, TOK_GE)
+        let t7 = try list_get(read toks, 7) else 7
+        expect_eq(t7.kind, TOK_PARAM)
+        expect_eq(t7.i, 1)
     } close list_free(take toks)
 }

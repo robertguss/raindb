@@ -16,6 +16,7 @@ pub const EX_IS_NULL: Int = 8
 pub const EX_IS_NOT_NULL: Int = 9
 pub const EX_AGG: Int = 10
 pub const EX_FN: Int = 11
+pub const EX_PARAM: Int = 12
 pub const OP_OR: Int = 1
 pub const OP_AND: Int = 2
 pub const OP_EQ: Int = 3
@@ -82,7 +83,8 @@ pub linear struct ParsedStmt {
     has_limit: Bool,
     limit_n: Int,
     has_offset: Bool,
-    offset_n: Int
+    offset_n: Int,
+    max_param: Int
 }
 
 fn new_parsed_stmt_tail(
@@ -96,7 +98,7 @@ fn new_parsed_stmt_tail(
                 ok(ir) => {
                     match list_new(Int, 8) {
                         ok(ur) => {
-                            return ok(ParsedStmt { kind: STMT_EMPTY, is_explain: false, if_flag: false, table_name: "", has_from: false, select_star: false, cols: cols, names: names, exprs: exprs, proj_roots: pr, insert_roots: ir, insert_width: 0, update_roots: ur, where_root: -1, has_order: false, order_col: "", order_desc: false, has_limit: false, limit_n: 0, has_offset: false, offset_n: 0 })
+                            return ok(ParsedStmt { kind: STMT_EMPTY, is_explain: false, if_flag: false, table_name: "", has_from: false, select_star: false, cols: cols, names: names, exprs: exprs, proj_roots: pr, insert_roots: ir, insert_width: 0, update_roots: ur, where_root: -1, has_order: false, order_col: "", order_desc: false, has_limit: false, limit_n: 0, has_offset: false, offset_n: 0, max_param: 0 })
                         }
                         err(_) => {
                             list_free(take cols)
@@ -163,13 +165,14 @@ pub struct StmtMeta {
     has_limit: Bool,
     limit_n: Int,
     has_offset: Bool,
-    offset_n: Int
+    offset_n: Int,
+    max_param: Int
 }
 
 pub fn stmt_meta(st: read ParsedStmt) -> Result(StmtMeta, DbError) {
     let tn = try bytes_clone(read st.table_name) else DbError.Oom
     let oc = try bytes_clone(read st.order_col) else DbError.Oom
-    return ok(StmtMeta { kind: st.kind, is_explain: st.is_explain, if_flag: st.if_flag, table_name: tn, has_from: st.has_from, select_star: st.select_star, insert_width: st.insert_width, where_root: st.where_root, has_order: st.has_order, order_col: oc, order_desc: st.order_desc, has_limit: st.has_limit, limit_n: st.limit_n, has_offset: st.has_offset, offset_n: st.offset_n })
+    return ok(StmtMeta { kind: st.kind, is_explain: st.is_explain, if_flag: st.if_flag, table_name: tn, has_from: st.has_from, select_star: st.select_star, insert_width: st.insert_width, where_root: st.where_root, has_order: st.has_order, order_col: oc, order_desc: st.order_desc, has_limit: st.has_limit, limit_n: st.limit_n, has_offset: st.has_offset, offset_n: st.offset_n, max_param: st.max_param })
 }
 
 pub fn stmt_cols_copy(st: read ParsedStmt, out: inout List(ColDef)) -> Result(Unit, DbError) {
@@ -239,7 +242,7 @@ pub fn stmt_ints_copy(st: read ParsedStmt, which: Int, out: inout List(Int)) -> 
 }
 
 pub fn free_parsed_stmt(st: take ParsedStmt) -> Unit {
-    let ParsedStmt { kind: _, is_explain: _, if_flag: _, table_name: _, has_from: _, select_star: _, cols: c, names: n, exprs: e, proj_roots: p, insert_roots: ir, insert_width: _, update_roots: ur, where_root: _, has_order: _, order_col: _, order_desc: _, has_limit: _, limit_n: _, has_offset: _, offset_n: _ } = st
+    let ParsedStmt { kind: _, is_explain: _, if_flag: _, table_name: _, has_from: _, select_star: _, cols: c, names: n, exprs: e, proj_roots: p, insert_roots: ir, insert_width: _, update_roots: ur, where_root: _, has_order: _, order_col: _, order_desc: _, has_limit: _, limit_n: _, has_offset: _, offset_n: _, max_param: _ } = st
     list_free(take c)
     list_free(take n)
     list_free(take e)
@@ -344,6 +347,13 @@ fn parse_primary(
     if t.kind == TOK_STR {
         pos = pos +% 1
         return push_expr(inout st, ExprNode { kind: EX_STR, op: 0, left: -1, right: -1, i: 0, f: 0.0, s: t.text, b: false })
+    }
+    if t.kind == TOK_PARAM {
+        pos = pos +% 1
+        if t.i > st.max_param {
+            st.max_param = t.i
+        }
+        return push_expr(inout st, ExprNode { kind: EX_PARAM, op: 0, left: -1, right: -1, i: t.i, f: 0.0, s: t.text, b: false })
     }
     if t.kind == TOK_LPAREN {
         pos = pos +% 1

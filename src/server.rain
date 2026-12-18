@@ -2,15 +2,33 @@ module Server
 
 import Types
 import Pager
+import BTree
 import SqlLex
 import SqlParse
 import SqlEval
 import PgWire
 
+pub struct PrepStmt {
+    cid: Int,
+    name: Bytes,
+    sql: Bytes,
+    oids_blob: Bytes
+}
+
+pub struct PortalEntry {
+    cid: Int,
+    name: Bytes,
+    stmt_name: Bytes,
+    params_blob: Bytes
+}
+
 pub linear struct DbEngine {
     pager: Pager,
     txn_owner: Int,
-    txn_failed: Bool
+    txn_failed: Bool,
+    prep_stmts: List(PrepStmt),
+    portals: List(PortalEntry),
+    sync_skip: Map(Int, Bool)
 }
 
 struct DbReq {
@@ -54,11 +72,41 @@ struct ClientStepOut {
 
 pub fn open_engine(db_path: read Bytes, cfg: DbConfig) -> Result(DbEngine, DbError) with Files {
     let p = try Pager.open_pager(read db_path, cfg)
-    return ok(DbEngine { pager: p, txn_owner: 0, txn_failed: false })
+    match list_new(PrepStmt, 16) {
+        ok(ps) => {
+            match list_new(PortalEntry, 16) {
+                ok(pe) => {
+                    match map_new(Int, Bool, 16) {
+                        ok(sk) => {
+                            return ok(DbEngine { pager: p, txn_owner: 0, txn_failed: false, prep_stmts: ps, portals: pe, sync_skip: sk })
+                        }
+                        err(_) => {
+                            list_free(take ps)
+                            list_free(take pe)
+                            Pager.close_pager(take p)
+                            return err(DbError.Oom)
+                        }
+                    }
+                }
+                err(_) => {
+                    list_free(take ps)
+                    Pager.close_pager(take p)
+                    return err(DbError.Oom)
+                }
+            }
+        }
+        err(_) => {
+            Pager.close_pager(take p)
+            return err(DbError.Oom)
+        }
+    }
 }
 
 pub fn close_engine(eng: take DbEngine) -> Unit with Files {
-    let DbEngine { pager: p_in, txn_owner: _, txn_failed: _ } = eng
+    let DbEngine { pager: p_in, txn_owner: _, txn_failed: _, prep_stmts: ps, portals: pe, sync_skip: sk } = eng
+    list_free(take ps)
+    list_free(take pe)
+    map_free(take sk)
     var p = p_in
     _ = Pager.checkpoint(inout p)
     Pager.close_pager(take p)
@@ -185,6 +233,381 @@ fn run_sql_string(eng: inout DbEngine, cid: Int, sql: read Bytes, out: inout Byt
     return ok(())
 }
 
+fn is_sync_skip(eng: read DbEngine, cid: Int) -> Bool {
+    if not map_has(read eng.sync_skip, cid) {
+        return false
+    }
+    match map_get(read eng.sync_skip, cid) {
+        ok(v) => {
+            return v
+        }
+        err(_) => {
+            return false
+        }
+    }
+}
+
+fn encode_oids(oids: read List(Int)) -> Result(Bytes, DbError) {
+    let n = list_len(read oids)
+    with var vals = try list_new(SqlVal, n +% 1) else DbError.Oom {
+        var i = 0
+        while i < n {
+            let v = try list_get(read oids, i) else DbError.Oom
+            _ = try list_push(inout vals, Types.val_int(v)) else DbError.Oom
+            i = i +% 1
+        }
+        return BTree.encode_row(read vals)
+    } close list_free(take vals)
+}
+
+fn decode_oids(blob: read Bytes, out: inout List(Int)) -> Result(Unit, DbError) {
+    list_clear(inout out)
+    with var vals = try list_new(SqlVal, 8) else DbError.Oom {
+        try BTree.decode_row(read blob, inout vals)
+        let n = list_len(read vals)
+        var i = 0
+        while i < n {
+            let v = try list_get(read vals, i) else DbError.Oom
+            _ = try list_push(inout out, v.i) else DbError.Oom
+            i = i +% 1
+        }
+    } close list_free(take vals)
+    return ok(())
+}
+
+fn find_prep_idx(stmts: read List(PrepStmt), cid: Int, name: read Bytes) -> Int {
+    let n = list_len(read stmts)
+    var i = 0
+    while i < n {
+        match list_get(read stmts, i) {
+            ok(s) => {
+                if s.cid == cid and bytes_eq(read s.name, read name) {
+                    return i
+                }
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    return -1
+}
+
+fn find_portal_idx(portals: read List(PortalEntry), cid: Int, name: read Bytes) -> Int {
+    let n = list_len(read portals)
+    var i = 0
+    while i < n {
+        match list_get(read portals, i) {
+            ok(p) => {
+                if p.cid == cid and bytes_eq(read p.name, read name) {
+                    return i
+                }
+            }
+            err(_) => {
+            }
+        }
+        i = i +% 1
+    }
+    return -1
+}
+
+fn cleanup_client_ext(eng: inout DbEngine, cid: Int) -> Unit {
+    _ = map_remove(inout eng.sync_skip, cid)
+    match list_new(PrepStmt, 8) {
+        ok(kept_init) => {
+            var kept = kept_init
+            let n = list_len(read eng.prep_stmts)
+            var i = 0
+            while i < n {
+                match list_get(read eng.prep_stmts, i) {
+                    ok(s) => {
+                        if s.cid != cid {
+                            _ = list_push(inout kept, s)
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                i = i +% 1
+            }
+            list_clear(inout eng.prep_stmts)
+            let kn = list_len(read kept)
+            var j = 0
+            while j < kn {
+                match list_get(read kept, j) {
+                    ok(s) => {
+                        _ = list_push(inout eng.prep_stmts, s)
+                    }
+                    err(_) => {
+                    }
+                }
+                j = j +% 1
+            }
+            list_free(take kept)
+        }
+        err(_) => {
+        }
+    }
+    match list_new(PortalEntry, 8) {
+        ok(kept_init) => {
+            var kept = kept_init
+            let n = list_len(read eng.portals)
+            var i = 0
+            while i < n {
+                match list_get(read eng.portals, i) {
+                    ok(p) => {
+                        if p.cid != cid {
+                            _ = list_push(inout kept, p)
+                        }
+                    }
+                    err(_) => {
+                    }
+                }
+                i = i +% 1
+            }
+            list_clear(inout eng.portals)
+            let kn = list_len(read kept)
+            var j = 0
+            while j < kn {
+                match list_get(read kept, j) {
+                    ok(p) => {
+                        _ = list_push(inout eng.portals, p)
+                    }
+                    err(_) => {
+                    }
+                }
+                j = j +% 1
+            }
+            list_free(take kept)
+        }
+        err(_) => {
+        }
+    }
+}
+
+fn record_ext_error(eng: inout DbEngine, cid: Int, e: read DbError, out: inout ByteBuf) -> Result(Unit, DbError) {
+    _ = map_put(inout eng.sync_skip, cid, true)
+    if eng.txn_owner == cid {
+        eng.txn_failed = true
+    }
+    return PgWire.write_error_response(inout out, Types.sqlstate_for(read e), err_msg_for(read e))
+}
+
+fn handle_ext_parse(eng: inout DbEngine, cid: Int, body: read Bytes, out: inout ByteBuf) -> Result(Unit, DbError) {
+    with var oids = try list_new(Int, 8) else DbError.Oom {
+        match PgWire.decode_parse_body(read body, inout oids) {
+            ok(pm) => {
+                let sl = try bytes_slice(read pm.sql, 0, bytes_len(read pm.sql)) else DbError.Oom
+                with var toks = try list_new(SqlToken, 32) else DbError.Oom {
+                    match SqlLex.tokenize(sl, inout toks) {
+                        ok(_) => {
+                            var pos = 0
+                            match SqlParse.parse_next(read toks, inout pos) {
+                                ok(st_in) => {
+                                    with st = st_in {
+                                        let meta = try SqlParse.stmt_meta(read st)
+                                        while list_len(read oids) < meta.max_param {
+                                            _ = try list_push(inout oids, 0) else DbError.Oom
+                                        }
+                                        let oblob = try encode_oids(read oids)
+                                        let idx = find_prep_idx(read eng.prep_stmts, cid, read pm.stmt_name)
+                                        let entry = PrepStmt { cid: cid, name: pm.stmt_name, sql: pm.sql, oids_blob: oblob }
+                                        if idx >= 0 {
+                                            try list_set(inout eng.prep_stmts, idx, entry) else DbError.Oom
+                                        } else {
+                                            _ = try list_push(inout eng.prep_stmts, entry) else DbError.Oom
+                                        }
+                                        try PgWire.write_parse_complete(inout out)
+                                    } close SqlParse.free_parsed_stmt(take st)
+                                }
+                                err(e) => {
+                                    try record_ext_error(inout eng, cid, read e, inout out)
+                                }
+                            }
+                        }
+                        err(e) => {
+                            try record_ext_error(inout eng, cid, read e, inout out)
+                        }
+                    }
+                } close list_free(take toks)
+            }
+            err(e) => {
+                try record_ext_error(inout eng, cid, read e, inout out)
+            }
+        }
+    } close list_free(take oids)
+    return ok(())
+}
+
+fn handle_ext_bind(eng: inout DbEngine, cid: Int, body: read Bytes, out: inout ByteBuf) -> Result(Unit, DbError) {
+    match PgWire.peek_bind_stmt_name(read body) {
+        ok(sname) => {
+            let sidx = find_prep_idx(read eng.prep_stmts, cid, read sname)
+            if sidx < 0 {
+                return record_ext_error(inout eng, cid, read DbError.NotFound, inout out)
+            }
+            let ps = try list_get(read eng.prep_stmts, sidx) else DbError.Oom
+            with var oids = try list_new(Int, 8) else DbError.Oom {
+                try decode_oids(read ps.oids_blob, inout oids)
+                with var params = try list_new(SqlVal, 8) else DbError.Oom {
+                    match PgWire.decode_bind_body(read body, read oids, inout params) {
+                        ok(bm) => {
+                            let pblob = try BTree.encode_row(read params)
+                            let pidx = find_portal_idx(read eng.portals, cid, read bm.portal_name)
+                            let entry = PortalEntry { cid: cid, name: bm.portal_name, stmt_name: bm.stmt_name, params_blob: pblob }
+                            if pidx >= 0 {
+                                try list_set(inout eng.portals, pidx, entry) else DbError.Oom
+                            } else {
+                                _ = try list_push(inout eng.portals, entry) else DbError.Oom
+                            }
+                            try PgWire.write_bind_complete(inout out)
+                        }
+                        err(e) => {
+                            try record_ext_error(inout eng, cid, read e, inout out)
+                        }
+                    }
+                } close list_free(take params)
+            } close list_free(take oids)
+        }
+        err(e) => {
+            try record_ext_error(inout eng, cid, read e, inout out)
+        }
+    }
+    return ok(())
+}
+
+fn handle_ext_describe(eng: inout DbEngine, cid: Int, body: read Bytes, out: inout ByteBuf) -> Result(Unit, DbError) with Files {
+    match PgWire.decode_target_body(read body) {
+        ok(tm) => {
+            var sidx = -1
+            if tm.target_kind == 'S' {
+                sidx = find_prep_idx(read eng.prep_stmts, cid, read tm.name)
+            } else if tm.target_kind == 'P' {
+                let pidx = find_portal_idx(read eng.portals, cid, read tm.name)
+                if pidx >= 0 {
+                    let pe = try list_get(read eng.portals, pidx) else DbError.Oom
+                    sidx = find_prep_idx(read eng.prep_stmts, cid, read pe.stmt_name)
+                }
+            }
+            if sidx < 0 {
+                return record_ext_error(inout eng, cid, read DbError.NotFound, inout out)
+            }
+            let ps = try list_get(read eng.prep_stmts, sidx) else DbError.Oom
+            if tm.target_kind == 'S' {
+                with var oids = try list_new(Int, 8) else DbError.Oom {
+                    try decode_oids(read ps.oids_blob, inout oids)
+                    try PgWire.write_param_desc(inout out, read oids)
+                } close list_free(take oids)
+            }
+            let sl = try bytes_slice(read ps.sql, 0, bytes_len(read ps.sql)) else DbError.Oom
+            with var toks = try list_new(SqlToken, 32) else DbError.Oom {
+                try SqlLex.tokenize(sl, inout toks)
+                var pos = 0
+                with st = try SqlParse.parse_next(read toks, inout pos) {
+                    match SqlEval.describe_stmt(inout eng.pager, read st) {
+                        ok(qr_in) => {
+                            with qr = qr_in {
+                                if SqlEval.res_has_rows(read qr) {
+                                    try PgWire.write_row_description(inout out, read qr)
+                                } else {
+                                    try PgWire.write_no_data(inout out)
+                                }
+                            } close SqlEval.free_result(take qr)
+                        }
+                        err(e) => {
+                            try record_ext_error(inout eng, cid, read e, inout out)
+                        }
+                    }
+                } close SqlParse.free_parsed_stmt(take st)
+            } close list_free(take toks)
+        }
+        err(e) => {
+            try record_ext_error(inout eng, cid, read e, inout out)
+        }
+    }
+    return ok(())
+}
+
+fn handle_ext_execute(eng: inout DbEngine, cid: Int, body: read Bytes, out: inout ByteBuf) -> Result(Unit, DbError) with Files {
+    match PgWire.decode_execute_body(read body) {
+        ok(em) => {
+            let pidx = find_portal_idx(read eng.portals, cid, read em.portal_name)
+            if pidx < 0 {
+                return record_ext_error(inout eng, cid, read DbError.NotFound, inout out)
+            }
+            let pe = try list_get(read eng.portals, pidx) else DbError.Oom
+            let sidx = find_prep_idx(read eng.prep_stmts, cid, read pe.stmt_name)
+            if sidx < 0 {
+                return record_ext_error(inout eng, cid, read DbError.NotFound, inout out)
+            }
+            let ps = try list_get(read eng.prep_stmts, sidx) else DbError.Oom
+            let sl = try bytes_slice(read ps.sql, 0, bytes_len(read ps.sql)) else DbError.Oom
+            with var params = try list_new(SqlVal, 8) else DbError.Oom {
+                try BTree.decode_row(read pe.params_blob, inout params)
+                with var toks = try list_new(SqlToken, 32) else DbError.Oom {
+                    try SqlLex.tokenize(sl, inout toks)
+                    var pos = 0
+                    with st = try SqlParse.parse_next(read toks, inout pos) {
+                        let meta = try SqlParse.stmt_meta(read st)
+                        if eng.txn_owner == cid and eng.txn_failed and meta.kind != STMT_ROLLBACK {
+                            _ = map_put(inout eng.sync_skip, cid, true)
+                            try PgWire.write_error_response(inout out, str_slice("25P02"), str_slice("current transaction is aborted, commands ignored until end of transaction block"))
+                        } else {
+                            var in_txn = eng.txn_owner == cid
+                            match SqlEval.exec_stmt_params(inout eng.pager, read st, read params, inout in_txn) {
+                                ok(qr_in) => {
+                                    with qr = qr_in {
+                                        try PgWire.write_query_rows_only(inout out, read qr)
+                                    } close SqlEval.free_result(take qr)
+                                    if in_txn {
+                                        eng.txn_owner = cid
+                                        if meta.kind == STMT_ROLLBACK {
+                                            eng.txn_failed = false
+                                        }
+                                    } else if eng.txn_owner == cid {
+                                        eng.txn_owner = 0
+                                        eng.txn_failed = false
+                                    }
+                                }
+                                err(e) => {
+                                    try record_ext_error(inout eng, cid, read e, inout out)
+                                }
+                            }
+                        }
+                    } close SqlParse.free_parsed_stmt(take st)
+                } close list_free(take toks)
+            } close list_free(take params)
+        }
+        err(e) => {
+            try record_ext_error(inout eng, cid, read e, inout out)
+        }
+    }
+    return ok(())
+}
+
+fn handle_ext_close(eng: inout DbEngine, cid: Int, body: read Bytes, out: inout ByteBuf) -> Result(Unit, DbError) {
+    match PgWire.decode_target_body(read body) {
+        ok(tm) => {
+            if tm.target_kind == 'S' {
+                let idx = find_prep_idx(read eng.prep_stmts, cid, read tm.name)
+                if idx >= 0 {
+                    try list_set(inout eng.prep_stmts, idx, PrepStmt { cid: -1, name: "", sql: "", oids_blob: "" }) else DbError.Oom
+                }
+            } else if tm.target_kind == 'P' {
+                let idx = find_portal_idx(read eng.portals, cid, read tm.name)
+                if idx >= 0 {
+                    try list_set(inout eng.portals, idx, PortalEntry { cid: -1, name: "", stmt_name: "", params_blob: "" }) else DbError.Oom
+                }
+            }
+            try PgWire.write_close_complete(inout out)
+        }
+        err(e) => {
+            try record_ext_error(inout eng, cid, read e, inout out)
+        }
+    }
+    return ok(())
+}
+
 fn process_rx_bytes(
     eng: inout DbEngine,
     cid: Int,
@@ -232,6 +655,7 @@ fn process_rx_bytes(
                         if fr.kind == FRAME_TERMINATE {
                             want_close = true
                         } else if fr.kind == FRAME_SYNC {
+                            _ = map_remove(inout eng.sync_skip, cid)
                             var st_ch = 'I'
                             if eng.txn_owner == cid {
                                 if eng.txn_failed {
@@ -241,10 +665,32 @@ fn process_rx_bytes(
                                 }
                             }
                             try PgWire.write_ready_for_query(inout out, st_ch)
+                        } else if fr.kind == FRAME_FLUSH {
                         } else if fr.kind == FRAME_QUERY {
+                            _ = map_remove(inout eng.sync_skip, cid)
                             try run_sql_string(inout eng, cid, read fr.sql, inout out)
+                        } else if fr.kind == FRAME_PARSE {
+                            if not is_sync_skip(read eng, cid) {
+                                try handle_ext_parse(inout eng, cid, read fr.sql, inout out)
+                            }
+                        } else if fr.kind == FRAME_BIND {
+                            if not is_sync_skip(read eng, cid) {
+                                try handle_ext_bind(inout eng, cid, read fr.sql, inout out)
+                            }
+                        } else if fr.kind == FRAME_DESCRIBE {
+                            if not is_sync_skip(read eng, cid) {
+                                try handle_ext_describe(inout eng, cid, read fr.sql, inout out)
+                            }
+                        } else if fr.kind == FRAME_EXECUTE {
+                            if not is_sync_skip(read eng, cid) {
+                                try handle_ext_execute(inout eng, cid, read fr.sql, inout out)
+                            }
+                        } else if fr.kind == FRAME_CLOSE {
+                            if not is_sync_skip(read eng, cid) {
+                                try handle_ext_close(inout eng, cid, read fr.sql, inout out)
+                            }
                         } else {
-                            try PgWire.write_error_response(inout out, str_slice("0A000"), str_slice("extended query protocol not yet implemented; use simple query"))
+                            try PgWire.write_error_response(inout out, str_slice("0A000"), str_slice("unsupported PostgreSQL wire message"))
                             var st_ch = 'I'
                             if eng.txn_owner == cid {
                                 st_ch = 'T'
@@ -289,6 +735,7 @@ fn db_worker(
             if job.stop {
                 running = false
             } else if job.disconnect {
+                cleanup_client_ext(inout eng, job.cid)
                 if eng.txn_owner == job.cid {
                     Pager.rollback_txn(inout eng.pager)
                     eng.txn_owner = 0

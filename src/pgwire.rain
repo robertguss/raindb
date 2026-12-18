@@ -1,5 +1,6 @@
 module PgWire
 
+import std.Str
 import Types
 import SqlEval
 
@@ -13,7 +14,13 @@ pub const FRAME_STARTUP: Int = 3
 pub const FRAME_QUERY: Int = 4
 pub const FRAME_TERMINATE: Int = 5
 pub const FRAME_SYNC: Int = 6
-pub const FRAME_UNSUPPORTED: Int = 7
+pub const FRAME_PARSE: Int = 7
+pub const FRAME_BIND: Int = 8
+pub const FRAME_DESCRIBE: Int = 9
+pub const FRAME_EXECUTE: Int = 10
+pub const FRAME_CLOSE: Int = 11
+pub const FRAME_FLUSH: Int = 12
+pub const FRAME_UNSUPPORTED: Int = 13
 
 wire(be) struct PgStartupHdr {
     len: u32,
@@ -33,8 +40,20 @@ wire(be) struct PgI32 {
     v: i32
 }
 
+wire(be) struct PgI64 {
+    v: i64
+}
+
+wire(be) struct PgF64 {
+    v: f64
+}
+
 wire(be) struct PgU16 {
     v: u16
+}
+
+wire(be) struct PgI16 {
+    v: i16
 }
 
 wire(be) struct PgColDescTail {
@@ -50,6 +69,214 @@ pub struct ParsedFrame {
     kind: Int,
     consumed: Int,
     sql: Bytes
+}
+
+pub struct ParseMsg {
+    stmt_name: Bytes,
+    sql: Bytes
+}
+
+pub struct BindMsg {
+    portal_name: Bytes,
+    stmt_name: Bytes
+}
+
+pub struct TargetMsg {
+    target_kind: Int,
+    name: Bytes
+}
+
+pub struct ExecMsg {
+    portal_name: Bytes,
+    max_rows: Int
+}
+
+fn read_cstr[r](sl: Slice(r), off: inout Int) -> Result(Bytes, DbError) {
+    let n = slice_len(sl)
+    let start = off
+    var i = off
+    while i >= 0 and i < n and sl[i] != 0 {
+        i = i +% 1
+    }
+    if i >= n or start < 0 or i < start or i > n {
+        return err(DbError.Protocol)
+    }
+    let out = try bytes_from_slice(sl[start .. i]) else DbError.Oom
+    off = i +% 1
+    return ok(out)
+}
+
+fn read_u16_be[r](sl: Slice(r), off: inout Int) -> Result(Int, DbError) {
+    let end = off +% 2
+    if off < 0 or end < off or end > slice_len(sl) {
+        return err(DbError.Protocol)
+    }
+    let w = try wire_decode(PgU16, sl[off .. end]) else DbError.Protocol
+    off = end
+    return ok(w.v)
+}
+
+fn read_u32_be[r](sl: Slice(r), off: inout Int) -> Result(Int, DbError) {
+    let end = off +% 4
+    if off < 0 or end < off or end > slice_len(sl) {
+        return err(DbError.Protocol)
+    }
+    let w = try wire_decode(PgU32, sl[off .. end]) else DbError.Protocol
+    off = end
+    return ok(w.v)
+}
+
+fn read_i32_be[r](sl: Slice(r), off: inout Int) -> Result(Int, DbError) {
+    let end = off +% 4
+    if off < 0 or end < off or end > slice_len(sl) {
+        return err(DbError.Protocol)
+    }
+    let w = try wire_decode(PgI32, sl[off .. end]) else DbError.Protocol
+    off = end
+    return ok(w.v)
+}
+
+pub fn decode_parse_body(body: read Bytes, out_oids: inout List(Int)) -> Result(ParseMsg, DbError) {
+    list_clear(inout out_oids)
+    let n = bytes_len(read body)
+    let sl = try bytes_slice(read body, 0, n) else DbError.Protocol
+    var off = 0
+    let stmt_name = try read_cstr(sl, inout off)
+    let sql = try read_cstr(sl, inout off)
+    let pcnt = try read_u16_be(sl, inout off)
+    var i = 0
+    while i < pcnt {
+        let oid = try read_u32_be(sl, inout off)
+        _ = try list_push(inout out_oids, oid) else DbError.Oom
+        i = i +% 1
+    }
+    return ok(ParseMsg { stmt_name: stmt_name, sql: sql })
+}
+
+fn decode_param_val[r](val_sl: Slice(r), fmt: Int, oid: Int) -> Result(SqlVal, DbError) {
+    let n = slice_len(val_sl)
+    if fmt == 1 {
+        if oid == 16 and n == 1 {
+            return ok(Types.val_bool(val_sl[0] != 0))
+        }
+        if oid == 21 and n == 2 {
+            let w = try wire_decode(PgI16, val_sl[0 .. 2]) else DbError.Protocol
+            return ok(Types.val_int(w.v))
+        }
+        if oid == 23 and n == 4 {
+            let w = try wire_decode(PgI32, val_sl[0 .. 4]) else DbError.Protocol
+            return ok(Types.val_int(w.v))
+        }
+        if oid == 20 and n == 8 {
+            let w = try wire_decode(PgI64, val_sl[0 .. 8]) else DbError.Protocol
+            return ok(Types.val_int(w.v))
+        }
+        if oid == 701 and n == 8 {
+            let w = try wire_decode(PgF64, val_sl[0 .. 8]) else DbError.Protocol
+            return ok(Types.val_float(w.v))
+        }
+        let raw = try bytes_from_slice(val_sl) else DbError.Oom
+        return ok(Types.val_text(take raw))
+    }
+    if oid == 20 or oid == 21 or oid == 23 {
+        let iv = try slice_parse_int(val_sl) else DbError.Constraint
+        return ok(Types.val_int(iv))
+    }
+    if oid == 700 or oid == 701 {
+        let fv = try slice_parse_float(val_sl) else DbError.Constraint
+        return ok(Types.val_float(fv))
+    }
+    if oid == 16 {
+        if Str.eq_ci(val_sl, str_slice("t")) or Str.eq_ci(val_sl, str_slice("true")) or Str.eq_ci(val_sl, str_slice("1")) {
+            return ok(Types.val_bool(true))
+        }
+        if Str.eq_ci(val_sl, str_slice("f")) or Str.eq_ci(val_sl, str_slice("false")) or Str.eq_ci(val_sl, str_slice("0")) {
+            return ok(Types.val_bool(false))
+        }
+        return err(DbError.Constraint)
+    }
+    let raw = try bytes_from_slice(val_sl) else DbError.Oom
+    return ok(Types.val_text(take raw))
+}
+
+pub fn peek_bind_stmt_name(body: read Bytes) -> Result(Bytes, DbError) {
+    let n = bytes_len(read body)
+    let sl = try bytes_slice(read body, 0, n) else DbError.Protocol
+    var off = 0
+    _ = try read_cstr(sl, inout off)
+    return read_cstr(sl, inout off)
+}
+
+pub fn decode_bind_body(
+    body: read Bytes,
+    param_oids: read List(Int),
+    out_params: inout List(SqlVal)
+) -> Result(BindMsg, DbError) {
+    list_clear(inout out_params)
+    let n = bytes_len(read body)
+    let sl = try bytes_slice(read body, 0, n) else DbError.Protocol
+    var off = 0
+    let portal_name = try read_cstr(sl, inout off)
+    let stmt_name = try read_cstr(sl, inout off)
+    let fcnt = try read_u16_be(sl, inout off)
+    with var fmts = try list_new(Int, fcnt +% 1) else DbError.Oom {
+        var fi = 0
+        while fi < fcnt {
+            let f = try read_u16_be(sl, inout off)
+            _ = try list_push(inout fmts, f) else DbError.Oom
+            fi = fi +% 1
+        }
+        let vcnt = try read_u16_be(sl, inout off)
+        let oid_n = list_len(read param_oids)
+        var vi = 0
+        while vi < vcnt {
+            let vlen = try read_i32_be(sl, inout off)
+            if vlen < 0 {
+                _ = try list_push(inout out_params, Types.val_null()) else DbError.Oom
+            } else {
+                let end = off +% vlen
+                if off < 0 or end < off or end > slice_len(sl) {
+                    return err(DbError.Protocol)
+                }
+                var fmt = 0
+                if fcnt == 1 {
+                    fmt = try list_get(read fmts, 0) else DbError.Oom
+                } else if vi < fcnt {
+                    fmt = try list_get(read fmts, vi) else DbError.Oom
+                }
+                var oid = 0
+                if vi < oid_n {
+                    oid = try list_get(read param_oids, vi) else DbError.Oom
+                }
+                let sv = try decode_param_val(sl[off .. end], fmt, oid)
+                off = end
+                _ = try list_push(inout out_params, sv) else DbError.Oom
+            }
+            vi = vi +% 1
+        }
+    } close list_free(take fmts)
+    return ok(BindMsg { portal_name: portal_name, stmt_name: stmt_name })
+}
+
+pub fn decode_target_body(body: read Bytes) -> Result(TargetMsg, DbError) {
+    let n = bytes_len(read body)
+    let sl = try bytes_slice(read body, 0, n) else DbError.Protocol
+    if slice_len(sl) < 2 {
+        return err(DbError.Protocol)
+    }
+    let tk = sl[0]
+    var off = 1
+    let nm = try read_cstr(sl, inout off)
+    return ok(TargetMsg { target_kind: tk, name: nm })
+}
+
+pub fn decode_execute_body(body: read Bytes) -> Result(ExecMsg, DbError) {
+    let n = bytes_len(read body)
+    let sl = try bytes_slice(read body, 0, n) else DbError.Protocol
+    var off = 0
+    let pname = try read_cstr(sl, inout off)
+    let max_rows = try read_i32_be(sl, inout off)
+    return ok(ExecMsg { portal_name: pname, max_rows: max_rows })
 }
 
 pub fn parse_startup[r](data: Slice(r)) -> Result(ParsedFrame, DbError) {
@@ -97,6 +324,9 @@ pub fn parse_msg[r](data: Slice(r)) -> Result(ParsedFrame, DbError) {
     if hdr.tag == 'S' {
         return ok(ParsedFrame { kind: FRAME_SYNC, consumed: total, sql: "" })
     }
+    if hdr.tag == 'H' {
+        return ok(ParsedFrame { kind: FRAME_FLUSH, consumed: total, sql: "" })
+    }
     if hdr.tag == 'Q' {
         var end = total
         if end > hsz and end <= n {
@@ -110,6 +340,29 @@ pub fn parse_msg[r](data: Slice(r)) -> Result(ParsedFrame, DbError) {
         }
         let sql = try bytes_from_slice(data[hsz .. end]) else DbError.Oom
         return ok(ParsedFrame { kind: FRAME_QUERY, consumed: total, sql: sql })
+    }
+    if hsz < 0 or total < hsz or total > n {
+        return err(DbError.Protocol)
+    }
+    if hdr.tag == 'P' {
+        let body = try bytes_from_slice(data[hsz .. total]) else DbError.Oom
+        return ok(ParsedFrame { kind: FRAME_PARSE, consumed: total, sql: body })
+    }
+    if hdr.tag == 'B' {
+        let body = try bytes_from_slice(data[hsz .. total]) else DbError.Oom
+        return ok(ParsedFrame { kind: FRAME_BIND, consumed: total, sql: body })
+    }
+    if hdr.tag == 'D' {
+        let body = try bytes_from_slice(data[hsz .. total]) else DbError.Oom
+        return ok(ParsedFrame { kind: FRAME_DESCRIBE, consumed: total, sql: body })
+    }
+    if hdr.tag == 'E' {
+        let body = try bytes_from_slice(data[hsz .. total]) else DbError.Oom
+        return ok(ParsedFrame { kind: FRAME_EXECUTE, consumed: total, sql: body })
+    }
+    if hdr.tag == 'C' {
+        let body = try bytes_from_slice(data[hsz .. total]) else DbError.Oom
+        return ok(ParsedFrame { kind: FRAME_CLOSE, consumed: total, sql: body })
     }
     return ok(ParsedFrame { kind: FRAME_UNSUPPORTED, consumed: total, sql: "" })
 }
@@ -151,6 +404,40 @@ pub fn write_empty_query(out: inout ByteBuf) -> Result(Unit, DbError) {
     return ok(())
 }
 
+pub fn write_parse_complete(out: inout ByteBuf) -> Result(Unit, DbError) {
+    try wire_append(inout out, PgMsgHdr { tag: '1' & 0xFF, len: 4 }) else DbError.Oom
+    return ok(())
+}
+
+pub fn write_bind_complete(out: inout ByteBuf) -> Result(Unit, DbError) {
+    try wire_append(inout out, PgMsgHdr { tag: '2' & 0xFF, len: 4 }) else DbError.Oom
+    return ok(())
+}
+
+pub fn write_close_complete(out: inout ByteBuf) -> Result(Unit, DbError) {
+    try wire_append(inout out, PgMsgHdr { tag: '3' & 0xFF, len: 4 }) else DbError.Oom
+    return ok(())
+}
+
+pub fn write_no_data(out: inout ByteBuf) -> Result(Unit, DbError) {
+    try wire_append(inout out, PgMsgHdr { tag: 'n' & 0xFF, len: 4 }) else DbError.Oom
+    return ok(())
+}
+
+pub fn write_param_desc(out: inout ByteBuf, param_oids: read List(Int)) -> Result(Unit, DbError) {
+    let n = list_len(read param_oids)
+    let body_len = 4 +% 2 +% n *% 4
+    try wire_append(inout out, PgMsgHdr { tag: 't' & 0xFF, len: body_len & 0xFFFFFFFF }) else DbError.Oom
+    try wire_append(inout out, PgU16 { v: n & 0xFFFF }) else DbError.Oom
+    var i = 0
+    while i < n {
+        let oid = try list_get(read param_oids, i) else DbError.Oom
+        try wire_append(inout out, PgU32 { v: oid & 0xFFFFFFFF }) else DbError.Oom
+        i = i +% 1
+    }
+    return ok(())
+}
+
 pub fn write_command_complete(out: inout ByteBuf, tag: read Bytes) -> Result(Unit, DbError) {
     let body_len = 4 +% bytes_len(read tag) +% 1
     try wire_append(inout out, PgMsgHdr { tag: 'C' & 0xFF, len: body_len & 0xFFFFFFFF }) else DbError.Oom
@@ -179,28 +466,33 @@ pub fn write_error_response(
     return ok(())
 }
 
-pub fn write_query_result(out: inout ByteBuf, qr: read QueryResult) -> Result(Unit, DbError) {
+pub fn write_row_description(out: inout ByteBuf, qr: read QueryResult) -> Result(Unit, DbError) {
+    let col_n = SqlEval.res_col_count(read qr)
+    with var body = try buf_new(128) else DbError.Oom {
+        try wire_append(inout body, PgU16 { v: col_n & 0xFFFF }) else DbError.Oom
+        var c = 0
+        while c < col_n {
+            let nm = try SqlEval.res_col_name(read qr, c)
+            let oid = try SqlEval.res_col_oid(read qr, c)
+            try buf_append_bytes(inout body, read nm) else DbError.Oom
+            try buf_push_byte(inout body, 0) else DbError.Oom
+            try wire_append(inout body, PgColDescTail { table_oid: 0, col_attr: (c +% 1) & 0xFFFF, type_oid: oid & 0xFFFFFFFF, type_len: -1, type_mod: -1, fmt_code: 0 }) else DbError.Oom
+            c = c +% 1
+        }
+        let blen = buf_len(read body)
+        try wire_append(inout out, PgMsgHdr { tag: 'T' & 0xFF, len: (4 +% blen) & 0xFFFFFFFF }) else DbError.Oom
+        let bsl = try buf_slice(read body, 0, blen) else DbError.Oom
+        try buf_append_slice(inout out, bsl) else DbError.Oom
+    } close buf_free(take body)
+    return ok(())
+}
+
+pub fn write_query_rows_only(out: inout ByteBuf, qr: read QueryResult) -> Result(Unit, DbError) {
     if SqlEval.res_is_empty(read qr) {
         return write_empty_query(inout out)
     }
     if SqlEval.res_has_rows(read qr) {
         let col_n = SqlEval.res_col_count(read qr)
-        with var body = try buf_new(128) else DbError.Oom {
-            try wire_append(inout body, PgU16 { v: col_n & 0xFFFF }) else DbError.Oom
-            var c = 0
-            while c < col_n {
-                let nm = try SqlEval.res_col_name(read qr, c)
-                let oid = try SqlEval.res_col_oid(read qr, c)
-                try buf_append_bytes(inout body, read nm) else DbError.Oom
-                try buf_push_byte(inout body, 0) else DbError.Oom
-                try wire_append(inout body, PgColDescTail { table_oid: 0, col_attr: (c +% 1) & 0xFFFF, type_oid: oid & 0xFFFFFFFF, type_len: -1, type_mod: -1, fmt_code: 0 }) else DbError.Oom
-                c = c +% 1
-            }
-            let blen = buf_len(read body)
-            try wire_append(inout out, PgMsgHdr { tag: 'T' & 0xFF, len: (4 +% blen) & 0xFFFFFFFF }) else DbError.Oom
-            let bsl = try buf_slice(read body, 0, blen) else DbError.Oom
-            try buf_append_slice(inout out, bsl) else DbError.Oom
-        } close buf_free(take body)
         let row_n = SqlEval.res_row_count(read qr)
         with var rbuf = try buf_new(128) else DbError.Oom {
             with var fbuf = try buf_new(64) else DbError.Oom {
@@ -239,7 +531,17 @@ pub fn write_query_result(out: inout ByteBuf, qr: read QueryResult) -> Result(Un
     return write_command_complete(inout out, read tag)
 }
 
-test "pgwire encodes and parses SSLRequest, Startup v3, Query, and ReadyForQuery" {
+pub fn write_query_result(out: inout ByteBuf, qr: read QueryResult) -> Result(Unit, DbError) {
+    if SqlEval.res_is_empty(read qr) {
+        return write_empty_query(inout out)
+    }
+    if SqlEval.res_has_rows(read qr) {
+        try write_row_description(inout out, read qr)
+    }
+    return write_query_rows_only(inout out, read qr)
+}
+
+test "pgwire encodes and parses Startup, Simple Query, Parse, Bind, Describe, and Execute" {
     with var b = try buf_new(64) else 1 {
         try wire_append(inout b, PgStartupHdr { len: 8, proto: PG_SSL_CODE }) else 2
         let sl1 = try buf_slice(read b, 0, buf_len(read b)) else 3
@@ -257,9 +559,23 @@ test "pgwire encodes and parses SSLRequest, Startup v3, Query, and ReadyForQuery
         expect_eq(f2.kind, FRAME_QUERY)
         expect(bytes_eq(read f2.sql, "SELECT 1;"))
         buf_clear(inout b)
-        try write_startup_reply(inout b, 7) else 10
-        let sl3 = try buf_slice(read b, 0, buf_len(read b)) else 11
-        expect_eq(try slice_byte_at(sl3, 0) else 12, 'R')
-        expect_eq(try slice_byte_at(sl3, slice_len(sl3) -% 1) else 13, 'I')
+        let pbody_len = 4 +% 3 +% 11 +% 2 +% 4
+        try wire_append(inout b, PgMsgHdr { tag: 'P' & 0xFF, len: pbody_len & 0xFFFFFFFF }) else 10
+        try buf_append_bytes(inout b, "s1") else 11
+        try buf_push_byte(inout b, 0) else 12
+        try buf_append_bytes(inout b, "SELECT $1;") else 13
+        try buf_push_byte(inout b, 0) else 14
+        try wire_append(inout b, PgU16 { v: 1 }) else 15
+        try wire_append(inout b, PgU32 { v: 23 }) else 16
+        let sl3 = try buf_slice(read b, 0, buf_len(read b)) else 17
+        let f3 = try parse_msg(sl3) else 18
+        expect_eq(f3.kind, FRAME_PARSE)
+        with var oids = try list_new(Int, 4) else 19 {
+            let pm = try decode_parse_body(read f3.sql, inout oids) else 20
+            expect(bytes_eq(read pm.stmt_name, "s1"))
+            expect(bytes_eq(read pm.sql, "SELECT $1;"))
+            expect_eq(list_len(read oids), 1)
+            expect_eq(try list_get(read oids, 0) else 21, 23)
+        } close list_free(take oids)
     } close buf_free(take b)
 }
