@@ -10,7 +10,15 @@ A crash-safe, single-binary SQL database server speaking the **PostgreSQL v3 wir
 
 ## Quick Start
 
-Requires [Rain `v0.9.1+`](https://github.com/robertguss/rain).
+### Install via Homebrew (macOS Apple Silicon & Linux)
+
+```bash
+brew install robertguss/tap/raindb
+raindb --version
+raindb --host 127.0.0.1 --port 5432 --db /tmp/demo.db
+```
+
+Or download prebuilt tarballs from the [Releases](https://github.com/robertguss/raindb/releases/tag/v0.1.0) page, or build from source with [Rain `v0.9.1+`](https://github.com/robertguss/rain):
 
 ```bash
 rain build --release -o /tmp/raindb
